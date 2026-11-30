@@ -65,10 +65,10 @@ class OrchestratorOutputAdapter:
     ) -> dict:
         """Assemble Blue's role input from verified cases and a trusted rule view.
 
-        `blue_detection` must come from an approved rule representation
-        adapter. The current round_request uses SPL while Blue's published
-        input schema requires Sigma, so this method fails closed when no
-        compatible representation is supplied.
+        `blue_detection`, when supplied, must come from an approved,
+        identity- and version-matched rule representation adapter. Without
+        one, the frozen round request's supported rule language is mapped to
+        Blue's input format (for example, ``splunk_spl`` to ``spl``).
         """
         record = self.manager.get_round(round_id)
         config = record.config
@@ -87,11 +87,28 @@ class OrchestratorOutputAdapter:
 
         source_rule = blue_detection
         if source_rule is None:
-            source_rule = config.detection
-        if source_rule.get("rule_format") != "sigma":
+            rule_format_by_language = {"splunk_spl": "spl", "sigma": "sigma"}
+            rule_format = rule_format_by_language.get(config.detection["rule_language"])
+            if rule_format is None:
+                raise ContractAlignmentError(
+                    f"No Blue rule format mapping for round_request rule_language="
+                    f"{config.detection['rule_language']!r}"
+                )
+            source_rule = {
+                "detection_id": config.detection["detection_id"],
+                "rule_version": config.detection["rule_version"],
+                "rule_format": rule_format,
+                "rule_text": config.detection["rule_text"],
+                "logic_summary": config.detection["logic_summary"],
+            }
+            if "attack_techniques" in config.detection:
+                source_rule["attack_techniques"] = config.detection["attack_techniques"]
+        if not isinstance(source_rule, Mapping):
+            raise InterfaceError("Blue rule representation must be a mapping")
+        if source_rule.get("rule_format") not in {"sigma", "spl"}:
             raise ContractAlignmentError(
-                "Blue input requires Sigma, but round_request currently carries rule_language='splunk_spl'. "
-                "Provide an approved, version-matched Blue rule representation adapter; no implicit conversion is allowed."
+                "Blue rule_format must be either 'sigma' or 'spl'; provide an approved, "
+                "identity- and version-matched rule representation adapter."
             )
         if source_rule.get("detection_id") != config.detection["detection_id"] or source_rule.get("rule_version") != config.detection["rule_version"]:
             raise InvalidCrossContract("Blue rule representation does not match the frozen detection identity/version")
@@ -147,6 +164,7 @@ class OrchestratorOutputAdapter:
         frozen_request = record.config.to_dict()
         message = {
             "contract_version": "0.1.0",
+            "judge_input_id": f"judge-input-{round_id}",
             "task_id": round_id,
             "detection_id": record.config.detection["detection_id"],
             "baseline_match_set": baseline,

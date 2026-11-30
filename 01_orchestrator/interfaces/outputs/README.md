@@ -16,39 +16,31 @@ The caller or `RoundWorkflow` sends each built input to its recipient.
 
 ## Blue input
 
-The current `round_request.detection` uses `rule_language: splunk_spl`, while
-the Blue input schema requires Sigma YAML and `rule_format: sigma`. Supply an
-approved Sigma representation whose detection ID and rule version match the
-frozen request. The builder refuses to convert or relabel SPL. The caller also
+Blue's input schema accepts `rule_format: sigma` and `rule_format: spl`. When
+no alternate representation is supplied, the builder maps the frozen
+`round_request` language `splunk_spl` to Blue's `spl` format and carries the
+same rule text. A caller may supply an approved, identity- and version-matched
+Sigma or SPL representation through `blue_detection`. The caller also
 supplies `edit_constraints`; their policy source/version is not currently
 frozen in `round_request`.
 
-## Judge input gap
+## Judge input
 
-There is no shared Judge-input contract yet, so `build_judge_input` validates a
-temporary Orchestrator envelope. It preserves the shared `match_set` and
-`reviewed_label_set` documents under `baseline_match_set`,
-`candidate_match_set`, and `reviewed_label_set`, and includes frozen criteria
-and version metadata.
-
-The deterministic Judge's current validator expects `evaluation_set`,
-`baseline`, `candidate`, `reviewed_labels`, and `provenance`. It also requires
-fields not present in the current shared artifact shape, including the full
-evaluation event inventory and per-match evidence references. The Judge
-criteria property names differ too. Consequently, this builder's output is
-not yet a valid input to the real Judge. Agree on the canonical input and a
-lossless mapping before connecting it; the dev mock only accepts the local
-Orchestrator shape.
+`build_judge_input` assembles the Judge input defined by the supplied
+`judge_input` schema. It preserves the shared `match_set` and
+`reviewed_label_set` messages, includes a stable `judge_input_id`, and copies
+the frozen criteria thresholds and pinned versions. The development Judge
+validator uses these same bundle fields.
 
 ## Judge result and feedback
 
 The input adapter validates returned `judge_result` messages against the
-published shared schema. It checks task identity when supplied and, for
-PASS/REJECT, checks the criteria version. It does not yet verify every
-provenance identity against the stored artifacts. A Judge INCONCLUSIVE result
-with a null task ID (used when the Judge cannot read its input) must be retained
-for audit/error handling rather than associated with a round feedback record;
-that case needs explicit handling.
+published shared schema and requires their task identity to match the active
+round. In particular, an INCONCLUSIVE result with a null task ID is rejected
+from round feedback because it cannot be attributed to this round. For
+PASS/REJECT, the adapter checks all provenance IDs, criteria, contract
+versions, and evaluation summary identities against the frozen request and
+stored evidence artifacts.
 
 For a round-associated Judge result, `complete_round` stores a shared
 `feedback_record` before transitioning the manager to `COMPLETED` for

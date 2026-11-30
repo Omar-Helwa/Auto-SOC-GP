@@ -40,22 +40,24 @@ multiple artifact writes and a round update.
 
 Published contracts are used for `round_request`, `red_input`, proposals,
 reviewed labels, match sets, candidate rules, `judge_result`,
-`feedback_record`, and `error_response`. Two local schemas remain temporary:
-the full `telemetry_evidence` envelope and the outer `judge_input` handoff.
-Their status is in [`contracts/README.md`](contracts/README.md).
+`feedback_record`, and `error_response`. The full `telemetry_evidence`
+envelope remains local. The Judge-input schema is a local copy of the supplied
+Judge contract; the Judge's default schema lookup still needs that contract
+published under `00_shared_contracts`. See [`contracts/README.md`](contracts/README.md).
 
-The Judge result is schema-validated and its task ID is checked when present.
-For PASS/REJECT, the Orchestrator also checks the criteria version. It does
-not yet compare every result provenance field against the stored source
-artifacts. An INCONCLUSIVE Judge result with a null task ID is valid for an
+The Judge result is schema-validated and its task ID must identify the active round.
+For PASS/REJECT, the Orchestrator binds the Judge input ID, criteria, contract
+versions, match-set and execution IDs, candidate reference, label-set identity,
+and evaluation summary to the frozen request and stored artifacts. An
+INCONCLUSIVE Judge result with a null task ID is valid for an
 unreadable input in the Judge-result schema, but must not be associated with a
-round feedback record; that semantic case still needs explicit handling.
+round feedback record; such a result is rejected from round association.
 
-Blue's published input requires Sigma, but the frozen request carries Splunk
-SPL. The builder fails closed unless the caller supplies an approved,
-identity/version-matched Sigma representation. Edit constraints are caller
-supplied and do not currently have a frozen policy version in `round_request`.
-The Orchestrator does not convert SPL or create a policy on its own.
+Blue's published input accepts Sigma and SPL. The builder maps the frozen
+`splunk_spl` rule language to Blue's `spl` format, or accepts an approved,
+identity/version-matched Sigma or SPL representation from the caller. Edit
+constraints are caller supplied and do not currently have a frozen policy
+version in `round_request`.
 
 Install [`requirements.txt`](../requirements.txt) for schema validation and
 Mongo support. Run the Orchestrator suite from `01_orchestrator` with

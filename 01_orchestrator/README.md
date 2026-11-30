@@ -112,14 +112,13 @@ below before relying on the timeout as a hard execution bound.
 - **Real-component integration tests (item 11):** full-round tests use mock
   services. Blue's Sigma handoff and the Judge's real input/output round trip
   are not covered by an integration test.
-- **Judge input contract:** the shared project defines `judge_result`, but no
-  shared Judge-input contract. The temporary Orchestrator bundle currently
-  differs from the input shape required by the deterministic Judge. Agree on
-  and implement that handoff before connecting the real Judge.
-- **Blue input:** the round request contains Splunk SPL, while Blue requires
-  Sigma. Supply a trusted, matching Sigma representation; the Orchestrator
-  does not convert or relabel SPL. The edit-constraint policy is also not
-  versioned in the frozen round request.
+- **Judge input schema location:** the Orchestrator now validates and emits the
+  supplied Judge-input shape. The Judge's default schema lookup reads from
+  `00_shared_contracts`, so publish the same schema there before integration.
+- **Blue input:** Blue accepts Sigma and SPL; the Orchestrator maps the current
+  `splunk_spl` request language to Blue's `spl` format and accepts a trusted,
+  identity/version-matched alternate representation. The edit-constraint
+  policy is still not versioned in the frozen round request.
 
 The detailed interface limitations are in
 [`workflow/README.md`](workflow/README.md) and

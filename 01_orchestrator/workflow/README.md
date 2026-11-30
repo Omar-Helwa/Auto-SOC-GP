@@ -63,18 +63,17 @@ Orchestrator checks strict JSON values and required event identifiers.
 
 ## Integration gaps
 
-The temporary Orchestrator Judge input contains the shared match sets, reviewed
-labels, and frozen criteria. The deterministic Judge currently expects a
-different shape: `evaluation_set`, `baseline`, `candidate`, `reviewed_labels`,
-and `provenance`, plus a complete event inventory and other Judge-specific
-fields. The shared contracts define `judge_result`, but do not define this
-input. A real Judge call requires an agreed input contract and mapping; the
-mock Judge does not test that integration.
+The Orchestrator Judge input now follows the supplied Judge-input schema and
+the bundle shape consumed by the deterministic Judge validator. The schema is
+maintained in the Orchestrator's local contracts; publish the same schema
+under `00_shared_contracts` before using the Judge's default contract lookup,
+which reads schemas from that shared directory.
 
-Blue requires Sigma, while `round_request.detection` supplies Splunk SPL. The
-workflow requires a trusted, identity- and version-matched Sigma
-representation; it does not convert or relabel SPL. Blue edit constraints are
-supplied by the caller and are not frozen or versioned in the request.
+Blue's input supports Sigma and SPL. The workflow maps the current
+`round_request` language `splunk_spl` to Blue's `spl` format and can also
+accept a trusted, identity- and version-matched alternate representation.
+Blue edit constraints are supplied by the caller and are not frozen or
+versioned in the request.
 
 The Platform service must be implemented by the application composition and
 provide approved-search authorization. The current end-to-end and Mongo

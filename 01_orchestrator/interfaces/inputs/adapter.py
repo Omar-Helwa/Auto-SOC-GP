@@ -162,6 +162,14 @@ class OrchestratorInputAdapter:
                 contract = _ARTIFACT_CONTRACTS[artifact_name]
                 message = self.validator.validate(contract, payload)
                 payload_task_id = message.get("task_id")
+                if artifact_name == "judge_result" and payload_task_id is None:
+                    raise ContractValidationError(
+                        contract,
+                        [
+                            "judge_result.task_id is null and cannot be associated with this round; "
+                            "retain this unassociated result for audit handling only"
+                        ],
+                    )
                 if payload_task_id is not None and payload_task_id != round_id:
                     raise ContractValidationError(
                         contract,
@@ -177,13 +185,8 @@ class OrchestratorInputAdapter:
                 if artifact_name == "judge_result":
                     decision = message.get("decision", {})
                     status = decision.get("status") if isinstance(decision, Mapping) else None
-                    if status in ("PASS", "REJECT") and message.get("provenance", {}).get(
-                        "criteria"
-                    ) != record.config.criteria["thresholds"]:
-                        raise ContractValidationError(
-                            contract,
-                            ["judge_result.provenance.criteria differs from the frozen round criteria thresholds"],
-                        )
+                    if status in ("PASS", "REJECT"):
+                        self._validate_judge_result_provenance(record, message)
                 validated[artifact_name] = message
             missing = [
                 name for name in self._required_for(state)
@@ -357,6 +360,95 @@ class OrchestratorInputAdapter:
         candidate = self.validator.validate("match_set", self.artifacts.load("match_set", refs["candidate_match_set"]))
         labels = self.validator.validate("reviewed_label_set", self.artifacts.load("reviewed_label_set", refs["reviewed_label_set"]))
         validate_judge_evidence(record.config, blue, candidate_rule, baseline, candidate, labels)
+
+    def _validate_judge_result_provenance(self, record: Any, judge_result: Mapping[str, Any]) -> None:
+        """Bind every evaluated Judge result identity to this round's stored evidence."""
+        refs = record.artifacts
+        required = (
+            "candidate_rule",
+            "baseline_match_set",
+            "candidate_match_set",
+            "reviewed_label_set",
+        )
+        missing = [name for name in required if name not in refs]
+        if missing:
+            raise ContractValidationError(
+                "judge_result",
+                [f"cannot verify provenance; round is missing artifact references: {missing}"],
+            )
+
+        candidate_rule = self.validator.validate(
+            "candidate_rule", self.artifacts.load("candidate_rule", refs["candidate_rule"])
+        )
+        baseline = self.validator.validate(
+            "match_set", self.artifacts.load("match_set", refs["baseline_match_set"])
+        )
+        candidate = self.validator.validate(
+            "match_set", self.artifacts.load("match_set", refs["candidate_match_set"])
+        )
+        labels = self.validator.validate(
+            "reviewed_label_set", self.artifacts.load("reviewed_label_set", refs["reviewed_label_set"])
+        )
+
+        provenance = judge_result["provenance"]
+        summary = judge_result["evaluation_summary"]
+        expected_values = {
+            "judge_input_id": f"judge-input-{record.round_id}",
+            "provenance.baseline_match_set_id": baseline["match_set_id"],
+            "provenance.candidate_match_set_id": candidate["match_set_id"],
+            "provenance.baseline_execution_id": baseline["execution"]["execution_id"],
+            "provenance.candidate_execution_id": candidate["execution"]["execution_id"],
+            "provenance.candidate_ref": candidate_rule["candidate_id"],
+            "provenance.label_set_id": labels["label_set_id"],
+            "provenance.label_set_version": labels["label_set_version"],
+            "provenance.criteria": record.config.criteria["thresholds"],
+            "provenance.contract_versions.match_set": candidate["contract_version"],
+            "provenance.contract_versions.reviewed_label_set": labels["contract_version"],
+            "evaluation_summary.detection_id": record.config.detection["detection_id"],
+            "evaluation_summary.dataset_id": record.config.dataset["dataset_id"],
+            "evaluation_summary.dataset_version": record.config.dataset["dataset_version"],
+            "evaluation_summary.evaluation_set_id": record.config.dataset["evaluation_set_id"],
+            "evaluation_summary.total_events": labels["coverage"]["total_events"],
+            "evaluation_summary.baseline_rule_version": baseline["rule_version"],
+            "evaluation_summary.candidate_rule_version": candidate_rule["candidate_rule_version"],
+        }
+        actual_values = {
+            "judge_input_id": judge_result.get("judge_input_id"),
+            "provenance.baseline_match_set_id": provenance.get("baseline_match_set_id"),
+            "provenance.candidate_match_set_id": provenance.get("candidate_match_set_id"),
+            "provenance.baseline_execution_id": provenance.get("baseline_execution_id"),
+            "provenance.candidate_execution_id": provenance.get("candidate_execution_id"),
+            "provenance.candidate_ref": provenance.get("candidate_ref"),
+            "provenance.label_set_id": provenance.get("label_set_id"),
+            "provenance.label_set_version": provenance.get("label_set_version"),
+            "provenance.criteria": provenance.get("criteria"),
+            "provenance.contract_versions.match_set": provenance.get("contract_versions", {}).get("match_set"),
+            "provenance.contract_versions.reviewed_label_set": provenance.get("contract_versions", {}).get(
+                "reviewed_label_set"
+            ),
+            "evaluation_summary.detection_id": summary.get("detection_id"),
+            "evaluation_summary.dataset_id": summary.get("dataset_id"),
+            "evaluation_summary.dataset_version": summary.get("dataset_version"),
+            "evaluation_summary.evaluation_set_id": summary.get("evaluation_set_id"),
+            "evaluation_summary.total_events": summary.get("total_events"),
+            "evaluation_summary.baseline_rule_version": summary.get("baseline_rule_version"),
+            "evaluation_summary.candidate_rule_version": summary.get("candidate_rule_version"),
+        }
+        problems = [
+            (
+                "judge_result.provenance.criteria differs from the frozen round criteria thresholds"
+                if path == "provenance.criteria"
+                else f"{path} does not match the round's stored evidence"
+            )
+            for path, expected in expected_values.items()
+            if actual_values[path] != expected
+        ]
+        if provenance["contract_versions"]["match_set"] != baseline["contract_version"]:
+            problems.append(
+                "provenance.contract_versions.match_set does not match the stored baseline match set"
+            )
+        if problems:
+            raise ContractValidationError("judge_result", problems)
 
     def _reject_output(
         self,

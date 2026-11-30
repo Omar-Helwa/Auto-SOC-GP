@@ -7,20 +7,19 @@ boundary schema and no shared one exists.
 | Local schema | Why it is temporary | Replace/remove when |
 |---|---|---|
 | `telemetry_evidence.schema.json` | The shared telemetry folder defines `evidence_reference` and `reviewed_label_set`, but not the full evidence envelope currently stored by the Orchestrator. Mongo currently uses this local schema as a fallback too. | A complete shared `telemetry_evidence` schema is published and the repository/Orchestrator use it. |
-| `judge_input.schema.json` | There is no shared Judge-input schema. This file validates the Orchestrator's local outer bundle; it does not match the deterministic Judge's current input validator. | Agree on the canonical Judge input and migrate the producer and Judge consumer to it; then remove this local schema. |
+| `judge_input.schema.json` | Local validation copy of the supplied `autosoc://contracts/judge_input/0.1.0` schema. The deterministic Judge's default schema lookup reads from `00_shared_contracts`. | Publish the same schema under `00_shared_contracts/judge_input/` and have both components load that shared copy. |
 
 The `judge_result` and `feedback_record` messages use the published shared
 schemas directly. Blue's evidence view is an internal projection, not a
 separate contract; the completed Blue input is validated against Blue's
 published schema.
 
-**Current Judge integration blocker:** the local bundle contains
-`baseline_match_set`, `candidate_match_set`, `reviewed_label_set`, `criteria`,
-and `versions`. The current Judge expects `evaluation_set`, `baseline`,
-`candidate`, `reviewed_labels`, `criteria`, and `provenance`, including a full
-event inventory and per-event evidence references. These fields cannot all be
-derived safely from the current artifacts. The result contract alone does not
-define this input handoff.
+The Judge input builder and the local schema now use the supplied contract's
+`judge_input_id`, match-set, reviewed-label, criteria, and version fields. The
+Judge's default lookup still requires the schema to be published in the shared
+contracts directory.
 
-The validator prefers an available canonical schema over a local fallback.
-Do not copy or shadow a published contract schema here.
+Keep this local Judge-input schema byte-for-byte aligned in meaning with the
+supplied shared-contract definition. Once the schema is published under
+`00_shared_contracts`, remove this local copy and let `InterfaceValidator`
+load the canonical contract.

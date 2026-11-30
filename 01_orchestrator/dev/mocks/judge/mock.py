@@ -29,6 +29,7 @@ class MockJudge:
                 "dataset_id": judge_input["candidate_match_set"]["dataset"]["dataset_id"],
                 "dataset_version": judge_input["candidate_match_set"]["dataset"]["dataset_version"],
                 "evaluation_set_id": judge_input["candidate_match_set"]["dataset"]["evaluation_set_id"],
+                "total_events": judge_input["reviewed_label_set"]["coverage"]["total_events"],
                 "baseline_rule_version": judge_input["baseline_match_set"]["rule_version"],
                 "candidate_rule_version": judge_input["candidate_match_set"]["rule_version"],
             })
