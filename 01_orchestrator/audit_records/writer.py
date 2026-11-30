@@ -30,6 +30,7 @@ class AuditRecordWriter:
         *,
         round_id: Optional[str] = None,
         occurred_at: Optional[str] = None,
+        session: Any = None,
         **fields: Any,
     ) -> str:
         supplied = datetime.fromisoformat(occurred_at) if occurred_at else self._clock()
@@ -48,7 +49,9 @@ class AuditRecordWriter:
             occurred_at=timestamp.isoformat(),
             **fields,
         )
-        return self.store.append(event)
+        if session is None or not getattr(self.store, "supports_sessions", False):
+            return self.store.append(event)
+        return self.store.append(event, session=session)
 
     def record_component_start(
         self,

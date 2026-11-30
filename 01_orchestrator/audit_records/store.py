@@ -10,7 +10,7 @@ from .models import AuditRecord, AuditRecordError
 
 
 class AuditRecordStore(Protocol):
-    def append(self, record: AuditRecord | Mapping[str, Any]) -> str:
+    def append(self, record: AuditRecord | Mapping[str, Any], *, session: Any = None) -> str:
         """Append an immutable audit event and return its stable reference."""
 
     def list_for_round(self, round_id: str) -> list[dict[str, Any]]:
@@ -68,9 +68,14 @@ class MongoAuditRecordStore:
     def __init__(self, repository: Any):
         self._repository = repository
 
-    def append(self, record: AuditRecord | Mapping[str, Any]) -> str:
+    supports_sessions = True
+
+    def append(self, record: AuditRecord | Mapping[str, Any], *, session: Any = None) -> str:
         document = _document(record)
-        inserted_id = self._repository.save("audit_record", document)
+        if session is None:
+            inserted_id = self._repository.save("audit_record", document)
+        else:
+            inserted_id = self._repository.save("audit_record", document, session=session)
         return f"mongo://audit_record/{inserted_id}"
 
     def list_for_round(self, round_id: str) -> list[dict[str, Any]]:

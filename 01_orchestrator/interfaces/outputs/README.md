@@ -22,7 +22,12 @@ no alternate representation is supplied, the builder maps the frozen
 same rule text. A caller may supply an approved, identity- and version-matched
 Sigma or SPL representation through `blue_detection`. The caller also
 supplies `edit_constraints`; their policy source/version is not currently
-frozen in `round_request`.
+frozen in `round_request`. `RoundWorkflow` obtains these constraints from the
+Platform each time it prepares a Blue attempt, so a retry can receive a
+different constraint set. This is a reproducibility gap if constraints are
+expected to stay fixed for the round. Freeze a policy version/reference in the
+round request or persist the first resolved constraint set and reuse it on
+retries.
 
 ## Judge input
 

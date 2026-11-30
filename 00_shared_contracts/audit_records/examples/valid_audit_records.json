@@ -1,0 +1,49 @@
+{
+  "audit_record_version": "0.2.0",
+  "audit_id": "54e1ca89-1ca9-4db4-8b5c-c52e658125d4",
+  "task_id": "task-001",
+  "round_id": "task-001",
+  "event_type": "component_call_failed",
+  "occurred_at": "2026-11-30T10:15:30.123456+00:00",
+  "correlation_id": "7753fa40-3f49-4d7b-8d9d-4c8c119bb4c9",
+  "component": "red_role",
+  "step_state": "red_proposed",
+  "attempt": 1,
+  "based_on_transition_sequence": 1,
+  "transition_sequence": 2,
+  "status": "failed",
+  "versions": {
+    "contracts": "0.1.0",
+    "red_prompt": "red-prompt-v3",
+    "model_id": "model-example-1"
+  },
+  "model_id": "model-example-1",
+  "input_contract": "red_input",
+  "input_contract_version": "0.1.0",
+  "input_artifact_refs": {
+    "round_request": "mongo://round_request/665f1a2b3c4d5e6f7890abcd",
+    "red_input": "mongo://red_input/665f1a2b3c4d5e6f7890abce"
+  },
+  "input_payload": {
+    "task_id": "task-001",
+    "prompt_version": "red-prompt-v3"
+  },
+  "output_contracts": [],
+  "output_contract_versions": {},
+  "output_artifact_refs": {},
+  "raw_output": {
+    "message": "upstream model gateway unavailable"
+  },
+  "raw_output_source": "service_raw_response",
+  "raw_output_ref": "mongo://model_responses/665f1a2b3c4d5e6f7890abcf",
+  "validation": {
+    "status": "not_accepted"
+  },
+  "execution_refs": [],
+  "error": {
+    "category": "dependency",
+    "retryable": true,
+    "message": "upstream model gateway unavailable"
+  },
+  "detail": "red_role call failed"
+}

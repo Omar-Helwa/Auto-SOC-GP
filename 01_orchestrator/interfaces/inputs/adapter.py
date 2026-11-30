@@ -256,10 +256,30 @@ class OrchestratorInputAdapter:
                 ) from save_error
             raise
 
+        def record_completion(session: Any) -> None:
+            self._audit(
+                "component_call_completed", round_id, audit_context=audit_context,
+                session=session,
+                step_state=state.value,
+                transition_sequence=record.transitions[-1].sequence + 1,
+                status="succeeded",
+                output_contracts=tuple(validated),
+                output_contract_versions={
+                    name: payload["contract_version"]
+                    for name, payload in validated.items()
+                    if isinstance(payload.get("contract_version"), str)
+                },
+                output_artifact_refs=references,
+                raw_output_ref=raw_output_ref,
+                validation={"status": "accepted"},
+                detail=detail or "validated contract artifacts stored and round advanced",
+            )
+
         try:
             accepted = self.manager.accept_attempt_result(
                 round_id, state, detail=detail, artifacts=references,
                 raw_output_ref=raw_output_ref, observed_at=result_received_at,
+                commit_hook=record_completion,
             )
         except (ConcurrencyError, IntegrityError, InvalidTransitionError, RoundTimedOutError):
             # A known failed transition means these newly inserted documents
@@ -268,22 +288,6 @@ class OrchestratorInputAdapter:
             for contract, reference in reversed(newly_saved):
                 self.artifacts.delete(contract, reference)
             raise
-        self._audit(
-            "component_call_completed", round_id, audit_context=audit_context,
-            step_state=state.value,
-            transition_sequence=accepted.transitions[-1].sequence,
-            status="succeeded",
-            output_contracts=tuple(validated),
-            output_contract_versions={
-                name: payload["contract_version"]
-                for name, payload in validated.items()
-                if isinstance(payload.get("contract_version"), str)
-            },
-            output_artifact_refs=references,
-            raw_output_ref=raw_output_ref,
-            validation={"status": "accepted"},
-            detail=detail or "validated contract artifacts stored and round advanced",
-        )
         return accepted
 
     def accept_error_response(
@@ -544,12 +548,14 @@ class OrchestratorInputAdapter:
 
     def _audit(
         self, event_type: str, task_id: str, *,
-        audit_context: Optional[Mapping[str, Any]] = None, **fields: Any,
+        audit_context: Optional[Mapping[str, Any]] = None,
+        session: Any = None,
+        **fields: Any,
     ) -> None:
         if self.audit_writer is not None:
             merged = dict(audit_context or {})
             merged.update(fields)
-            self.audit_writer.record(event_type, task_id, **merged)
+            self.audit_writer.record(event_type, task_id, session=session, **merged)
 
 
 __all__ = ["ComponentFailure", "OrchestratorInputAdapter"]

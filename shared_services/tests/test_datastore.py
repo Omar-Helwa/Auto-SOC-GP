@@ -39,15 +39,38 @@ def test_invalid_red_proposal_is_rejected(repo, red_proposal_example):
     assert repo.count("red_proposal") == 0
 
 
-def test_auxiliary_round_record_without_schema_stores_unvalidated(repo):
-    # Audit and round records are auxiliary Mongo documents, not shared contracts.
+def test_round_record_is_unvalidated_but_audit_record_uses_its_shared_schema(repo):
+    import json
+    from pathlib import Path
+    from shared_services import config
+
     assert {"round_record", "audit_record"} <= set(ALL_COLLECTIONS)
     assert schema_registry.load_schema("round_record") is None
     round_id = repo.save("round_record", {"task_id": "t-9", "state": "created"})
-    audit_id = repo.save("audit_record", {"task_id": "t-9", "event_type": "test_event"})
+    example = Path(config.__file__).resolve().parents[1] / "00_shared_contracts" / "audit_records" / "examples" / "valid_audit_records.json"
+    audit = json.loads(example.read_text(encoding="utf-8"))
+    audit["task_id"] = audit["round_id"] = "t-9"
+    audit_id = repo.save("audit_record", audit)
     assert round_id and audit_id
     assert repo.count("round_record", {"task_id": "t-9"}) == 1
     assert repo.count("audit_record", {"task_id": "t-9"}) == 1
+    with pytest.raises(ContractViolation):
+        repo.save("audit_record", {"task_id": "t-9", "event_type": "test_event"})
+
+
+def test_audit_schema_enforces_uuid_and_timestamp_formats():
+    import json
+    from pathlib import Path
+    from shared_services import config
+    from shared_services.datastore.validation import validate
+
+    example = Path(config.__file__).resolve().parents[1] / "00_shared_contracts" / "audit_records" / "examples" / "valid_audit_records.json"
+    audit = json.loads(example.read_text(encoding="utf-8"))
+    audit["occurred_at"] = "not-a-date-time"
+    assert not validate(audit, "audit_record").ok
+    audit["occurred_at"] = "2026-11-30T10:15:30Z"
+    audit["audit_id"] = "not-a-uuid"
+    assert not validate(audit, "audit_record").ok
 
 
 def test_unknown_contract_raises(repo):
@@ -61,6 +84,7 @@ def test_schema_registry_reports_known_contracts():
     assert "error_response" in available
     assert "match_set" in available
     assert "reviewed_label_set" in available
+    assert "audit_record" in available
     assert "telemetry_evidence" in available
     assert "telemetry_evidence" not in schema_registry.temporary_contracts()
     assert "judge_result" not in schema_registry.missing_contracts()

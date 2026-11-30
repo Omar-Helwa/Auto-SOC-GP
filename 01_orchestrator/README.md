@@ -110,10 +110,14 @@ own network and subprocess operations. See the workflow README for details.
   audit storage. A caller that builds Mongo stores through the lower-level
   `create_workflow()` must explicitly supply a Mongo audit writer or audit
   events remain in memory.
-- **Audit schema validation (item 10):** Mongo currently reports that no
-  `audit_record` schema is published and stores those documents unvalidated.
-  The shared contract and repository need that schema registered before Mongo
-  can validate Orchestrator audit records.
+- **Audit data handling:** exact inputs and optional raw component outputs may
+  be embedded in audit events. Production redaction, size, access, and
+  retention policies are not configured here.
+- **Mongo transaction support:** with `MongoAuditRecordStore`, successful
+  component state transitions and their completion event commit together on
+  replica-set or sharded Mongo deployments. Standalone Mongo remains supported
+  with separate writes; there the two records can still diverge if a write
+  fails between them.
 - **Real-component integration tests (item 11):** full-round tests use mock
   services. Blue's Sigma handoff and the Judge's real input/output round trip
   are not covered by an integration test.

@@ -71,10 +71,15 @@ save or known state transition fails. Mongo writes across contract collections
 and the round record are not transactional, so ambiguous network failures can
 still leave an unreferenced document.
 
-Mongo audit writes use the shared repository's `audit_record` mapping. The
-repository currently warns that no audit-record schema is published and
-stores these documents without repository-level schema validation. The
-Orchestrator checks strict JSON values and required event identifiers.
+Mongo audit writes use the shared repository's `audit_record` mapping and
+published shared schema. The Orchestrator also checks strict JSON values and
+required event identifiers before persistence.
+
+For workflows using Mongo stores and `MongoAuditRecordStore`, the
+component-success transition and its `component_call_completed` event are
+committed in one database transaction on a transaction-capable Mongo deployment
+(replica set or sharded cluster). Standalone Mongo remains supported with
+separate writes, where a failure between the writes can leave them out of sync.
 
 ## Integration gaps
 
@@ -87,8 +92,10 @@ which reads schemas from that shared directory.
 Blue's input supports Sigma and SPL. The workflow maps the current
 `round_request` language `splunk_spl` to Blue's `spl` format and can also
 accept a trusted, identity- and version-matched alternate representation.
-Blue edit constraints are supplied by the caller and are not frozen or
-versioned in the request.
+Blue edit constraints are supplied by the Platform each time a Blue attempt is
+prepared and are not frozen or versioned in the request. A retry can therefore
+receive different constraints; see the output adapter README for the impact
+and options to make the policy stable across a round.
 
 The Platform service must be implemented by the application composition and
 provide approved-search authorization. The current end-to-end and Mongo

@@ -472,6 +472,7 @@ class RoundManager:
         detail: str = "",
         raw_output_ref: Optional[str] = None,
         observed_at: Optional[Union[datetime, str]] = None,
+        commit_hook: Optional[Callable[[Any], None]] = None,
     ) -> RoundRecord:
         """Finish the running attempt and advance in one durable state update."""
         if to_state in (RoundState.FAILED, RoundState.INCONCLUSIVE, RoundState.COMPLETED):
@@ -500,7 +501,15 @@ class RoundManager:
                 raw_output_ref=raw_output_ref,
             )
             self._append(record, to_state, detail=detail, artifacts=given, at=completed_at)
-            self._store.save(record)
+            if commit_hook is None:
+                self._store.save(record)
+            else:
+                save_with_hook = getattr(self._store, "save_with_hook", None)
+                if callable(save_with_hook):
+                    save_with_hook(record, commit_hook)
+                else:
+                    self._store.save(record)
+                    commit_hook(None)
             return self._load(round_id)
 
     # -- terminal exits

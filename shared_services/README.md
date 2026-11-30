@@ -41,7 +41,7 @@ One collection per stored contract message (see `config.CONTRACT_COLLECTIONS`):
 | feedback_record | `feedback_records` | yes |
 | error_response | `error_responses` | ✅ yes |
 | red_input (aux) | `red_inputs` | ✅ yes |
-| audit_record (aux) | `audit_records` | no: Orchestrator audit document |
+| audit_record (aux) | `audit_records` | yes: shared Orchestrator audit event |
 | round_record (aux) | `rounds` | no: orchestrator state, written by `MongoRoundStore` |
 
 Validation is **app-layer**: a document is checked against its contract's schema
