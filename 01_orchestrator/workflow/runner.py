@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import uuid
+import queue
+import threading
+from datetime import datetime, timezone
 from collections.abc import Mapping
 from typing import Any, Callable, Optional
 
@@ -12,7 +15,13 @@ from round_management.errors import make_error_response
 from round_management.states import RoundState, is_terminal
 
 from .errors import WorkflowAuditError, WorkflowBlockedError, WorkflowPersistenceError, WorkflowServiceError
-from .models import BlueInputContext, WorkflowInvocation, WorkflowResult, WorkflowStepOutput
+from .models import (
+    BlueInputContext,
+    WorkflowExecutionContext,
+    WorkflowInvocation,
+    WorkflowResult,
+    WorkflowStepOutput,
+)
 
 
 _COMPONENTS = {
@@ -39,7 +48,17 @@ class RoundWorkflow:
     Services are injected and must return canonical contract messages.
     """
 
-    def __init__(self, inputs: Any, outputs: Any, services: Any, audit_writer: Optional[AuditRecordWriter] = None):
+    def __init__(
+        self,
+        inputs: Any,
+        outputs: Any,
+        services: Any,
+        audit_writer: Optional[AuditRecordWriter] = None,
+        *,
+        max_in_flight_calls: int = 8,
+    ):
+        if type(max_in_flight_calls) is not int or max_in_flight_calls < 1:
+            raise ValueError("max_in_flight_calls must be a positive integer")
         if inputs.manager is not outputs.manager:
             raise ValueError("Input and output adapters must share the same RoundManager")
         if inputs.artifacts is not outputs.artifacts:
@@ -50,6 +69,7 @@ class RoundWorkflow:
         self.artifacts = inputs.artifacts
         self.services = services
         self.audit_writer = audit_writer or AuditRecordWriter(InMemoryAuditRecordStore())
+        self._execution_slots = threading.BoundedSemaphore(max_in_flight_calls)
         self.inputs.audit_writer = self.audit_writer
         self.outputs.audit_writer = self.audit_writer
 
@@ -70,10 +90,25 @@ class RoundWorkflow:
     def run_open_round(self, round_id: str) -> WorkflowResult:
         """Resume the next step for an existing nonterminal round."""
         while True:
+            if self.manager.enforce_timeout(round_id):
+                record = self.manager.get_round(round_id)
+                self._record_terminal(record)
+                return WorkflowResult(round_id=round_id, state=record.state.value, record=record)
             record = self.manager.get_round(round_id)
             if is_terminal(record.state):
                 self._record_terminal(record)
                 return WorkflowResult(round_id=round_id, state=record.state.value, record=record)
+            active_attempt = next(
+                (item for item in reversed(record.attempt_log) if item.outcome == "running"),
+                None,
+            )
+            if active_attempt is not None:
+                raise WorkflowBlockedError(
+                    "A component attempt is still active; resuming it could duplicate external work",
+                    round_id=round_id,
+                    state=record.state.value,
+                    details={"attempt_state": active_attempt.state.value, "attempt": active_attempt.number},
+                )
             state = record.state
             try:
                 if state is RoundState.CREATED:
@@ -117,165 +152,308 @@ class RoundWorkflow:
                     return WorkflowResult(round_id=round_id, state=record.state.value, record=record)
                 raise
 
-    def _run_step(self, round_id: str, target: RoundState, operation: Callable[[str], WorkflowInvocation]) -> None:
-        """Invoke one dependency with the configured retry policy."""
-        while True:
-            preparation_error: Optional[Exception] = None
+    def _run_step(
+        self, round_id: str, target: RoundState,
+        operation: Callable[[str, WorkflowExecutionContext], WorkflowInvocation],
+    ) -> None:
+        """Run one bounded step; retry only errors explicitly safe to retry."""
+        attempt = self.inputs.begin_attempt(round_id)
+        before = self.manager.get_round(round_id)
+        component = _COMPONENTS[target]
+        input_payload: Mapping[str, Any] = {
+            "round_request": before.config.to_dict(),
+            "artifact_refs": dict(before.artifacts),
+        }
+        input_artifact_refs = dict(before.artifacts)
+        input_artifact_refs["round_request"] = self._round_request_ref(round_id)
+        correlation_id = str(uuid.uuid4())
+        audit_context: dict[str, Any] = {
+            "correlation_id": correlation_id,
+            "component": component,
+            "step_state": target.value,
+            "attempt": attempt,
+            "based_on_transition_sequence": before.transitions[-1].sequence,
+            "versions": before.config.pinned_versions(),
+            "input_artifact_refs": input_artifact_refs,
+            "input_payload": input_payload,
+            "input_contract": _INPUT_CONTRACTS.get(target),
+            "input_contract_version": None,
+        }
+        try:
+            self.audit_writer.record_component_start(
+                task_id=round_id,
+                correlation_id=correlation_id,
+                component=component,
+                step_state=target.value,
+                attempt=attempt,
+                based_on_transition_sequence=before.transitions[-1].sequence,
+                versions=before.config.pinned_versions(),
+                input_artifact_refs=input_artifact_refs,
+                input_payload=input_payload,
+                input_contract=_INPUT_CONTRACTS.get(target),
+                input_contract_version=None,
+            )
+        except Exception as exc:
+            try:
+                self.manager.finish_attempt(
+                    round_id,
+                    "failed",
+                    error=f"Audit start record could not be stored: {exc}",
+                    error_category="dependency",
+                )
+            finally:
+                raise WorkflowAuditError(f"Could not persist audit start event for {target.value}") from exc
+
+        timeout_seconds = self.manager.remaining_timeout_seconds(round_id)
+        context = WorkflowExecutionContext.create(
+            self.manager.step_deadline(round_id),
+            idempotency_key=f"autosoc:{round_id}:{target.value}",
+            timeout_seconds=timeout_seconds,
+        )
+        if not self._execution_slots.acquire(timeout=context.remaining_seconds):
+            self._close_timed_out_step(
+                round_id, target, attempt, correlation_id, component, before,
+                input_payload, input_artifact_refs, output=None,
+                message="No execution worker became available before the step deadline",
+            )
+            return
+
+        result_queue: queue.Queue = queue.Queue(maxsize=1)
+
+        def execute() -> None:
             invocation: Optional[WorkflowInvocation] = None
             try:
-                invocation = operation(round_id)
-            except Exception as exc:
-                preparation_error = exc
-
-            attempt = self.inputs.begin_attempt(round_id)
-            before = self.manager.get_round(round_id)
-            component = invocation.component if invocation is not None else _COMPONENTS[target]
-            input_payload = invocation.input_payload if invocation is not None else {
-                "round_request": before.config.to_dict(),
-                "artifact_refs": dict(before.artifacts),
-            }
-            input_artifact_refs = dict(before.artifacts)
-            input_artifact_refs["round_request"] = self._round_request_ref(round_id)
-            if invocation is not None:
-                input_artifact_refs.update(invocation.input_artifact_refs)
-            correlation_id = str(uuid.uuid4())
-            audit_context = {
-                "correlation_id": correlation_id,
-                "component": component,
-                "step_state": target.value,
-                "attempt": attempt,
-                "based_on_transition_sequence": before.transitions[-1].sequence,
-                "versions": before.config.pinned_versions(),
-                "input_artifact_refs": input_artifact_refs,
-                "input_payload": input_payload,
-                "input_contract": _INPUT_CONTRACTS.get(target),
-                "input_contract_version": (
-                    input_payload.get("contract_version") if isinstance(input_payload, Mapping) else None
-                ),
-            }
-            try:
-                self.audit_writer.record_component_start(
-                    task_id=round_id,
+                invocation = operation(round_id, context)
+                if not isinstance(invocation, WorkflowInvocation):
+                    raise WorkflowServiceError(
+                        f"{target.value} preparation must return WorkflowInvocation", category="internal"
+                    )
+                prepared_refs = dict(input_artifact_refs)
+                prepared_refs.update(invocation.input_artifact_refs)
+                self.audit_writer.record(
+                    "component_input_prepared", round_id,
                     correlation_id=correlation_id,
-                    component=component,
+                    component=invocation.component,
                     step_state=target.value,
                     attempt=attempt,
                     based_on_transition_sequence=before.transitions[-1].sequence,
+                    status="validated",
                     versions=before.config.pinned_versions(),
-                    input_artifact_refs=input_artifact_refs,
-                    input_payload=input_payload,
+                    input_artifact_refs=prepared_refs,
+                    input_payload=invocation.input_payload,
                     input_contract=_INPUT_CONTRACTS.get(target),
                     input_contract_version=(
-                        input_payload.get("contract_version") if isinstance(input_payload, Mapping) else None
+                        invocation.input_payload.get("contract_version")
+                        if isinstance(invocation.input_payload, Mapping) else None
                     ),
+                    detail="exact component input prepared before invocation",
                 )
+                if context.cancelled or context.remaining_seconds <= 0:
+                    raise WorkflowServiceError(
+                        "Step deadline expired before component invocation",
+                        category="timeout",
+                        retryable=False,
+                    )
+                output = invocation.invoke(context)
+                finished_at = datetime.now(timezone.utc)
+                result_queue.put((invocation, output, finished_at, None))
             except Exception as exc:
-                # Do not invoke a component if its start event was not durably
-                # recorded. Retire the running attempt before surfacing this.
-                try:
-                    self.manager.finish_attempt(
-                        round_id,
-                        "failed",
-                        error=f"Audit start record could not be stored: {exc}",
-                        error_category="dependency",
-                    )
-                finally:
-                    raise WorkflowAuditError(f"Could not persist audit start event for {target.value}") from exc
+                result_queue.put((invocation, None, datetime.now(timezone.utc), exc))
+            finally:
+                self._execution_slots.release()
 
-            output: Optional[WorkflowStepOutput] = None
+        worker = threading.Thread(
+            target=execute,
+            name=f"autosoc-{target.value}-{attempt}",
+            daemon=True,
+        )
+        worker.start()
+        try:
+            invocation, output, finished_at, worker_error = result_queue.get(
+                timeout=context.remaining_seconds
+            )
+        except queue.Empty:
+            context.cancel()
+            self._close_timed_out_step(
+                round_id, target, attempt, correlation_id, component, before,
+                input_payload, input_artifact_refs, output=None,
+                message=f"Step exceeded {before.config.step_timeout_seconds}s; result was discarded",
+            )
+            return
+
+        if invocation is not None:
+            component = invocation.component
+            input_payload = invocation.input_payload
+            input_artifact_refs.update(invocation.input_artifact_refs)
+            audit_context.update(
+                component=component,
+                input_payload=input_payload,
+                input_artifact_refs=dict(input_artifact_refs),
+                input_contract_version=(
+                    input_payload.get("contract_version") if isinstance(input_payload, Mapping) else None
+                ),
+            )
+
+        if self.manager.enforce_timeout(round_id, observed_at=finished_at):
+            context.cancel()
+            self._record_component_failure(
+                round_id, target, attempt, correlation_id, component, before,
+                input_payload, input_artifact_refs,
+                WorkflowServiceError("Service returned after the step deadline; result was discarded", category="timeout"),
+                output if isinstance(output, WorkflowStepOutput) else None,
+            )
+            return
+
+        if worker_error is not None:
+            exc = worker_error
+            output = None
+        else:
+            exc = None
+
+        try:
+            if exc is not None:
+                raise exc
+            if not isinstance(output, WorkflowStepOutput):
+                raise WorkflowServiceError(
+                    f"{target.value} service must return WorkflowStepOutput", category="internal"
+                )
+            if target is RoundState.TELEMETRY_COLLECTED and not (
+                isinstance(output.raw_output_ref, str) and output.raw_output_ref.strip()
+            ):
+                raise WorkflowServiceError(
+                    "Telemetry collection must return a non-empty raw_output_ref", category="missing_information"
+                )
+            if target is RoundState.CANDIDATE_EXECUTED:
+                current = self.manager.get_round(round_id)
+                if "baseline_match_set" not in current.artifacts and "baseline_match_set" not in output.messages:
+                    raise WorkflowServiceError(
+                        "Candidate execution must provide baseline_match_set when evidence verification did not",
+                        category="missing_information",
+                    )
+            self.inputs.accept_step_result(
+                round_id,
+                target,
+                output.messages,
+                raw_output_ref=output.raw_output_ref,
+                detail=output.detail,
+                result_received_at=finished_at,
+                audit_context={
+                    **audit_context,
+                    "model_id": output.model_id,
+                    "raw_output": _audit_raw_output(output)[0],
+                    "raw_output_source": _audit_raw_output(output)[1],
+                    "execution_refs": tuple(_find_execution_refs(output.messages)),
+                    "decision": (
+                        output.messages.get("judge_result", {}).get("decision")
+                        if isinstance(output.messages.get("judge_result"), Mapping) else None
+                    ),
+                },
+            )
+            return
+        except WorkflowAuditError:
+            raise
+        except ComponentFailure as failure:
+            if failure.category == "timeout":
+                failure.retryable = False
+            self._record_component_failure(
+                round_id, target, attempt, correlation_id, component, before,
+                input_payload, input_artifact_refs, failure, output,
+            )
+            if failure.retryable:
+                return self._run_step(round_id, target, operation)
+            raise
+        except Exception as error:
+            current = self.manager.get_round(round_id)
+            attempt_still_running = any(
+                item.state is target and item.outcome == "running"
+                for item in current.attempt_log
+            )
+            if not attempt_still_running:
+                if is_terminal(current.state):
+                    return
+                raise WorkflowPersistenceError(
+                    f"Persistence failed after the {target.value} attempt was finalized; "
+                    "resume the round from its stored state"
+                ) from error
+            self._record_component_failure(
+                round_id, target, attempt, correlation_id, component, before,
+                input_payload, input_artifact_refs, error, output,
+            )
+            category = getattr(error, "category", getattr(error, "error_category", "internal"))
+            retryable = bool(getattr(error, "retryable", False))
+            if category == "timeout":
+                retryable = False
+            if category not in {"validation", "missing_information", "dependency", "timeout", "internal"}:
+                category = "internal"
+                retryable = False
             try:
-                if preparation_error is not None:
-                    raise preparation_error
-                assert invocation is not None
-                output = invocation.invoke()
-                if not isinstance(output, WorkflowStepOutput):
-                    raise WorkflowServiceError(
-                        f"{target.value} service must return WorkflowStepOutput", category="internal"
-                    )
-                if target is RoundState.TELEMETRY_COLLECTED and not (
-                    isinstance(output.raw_output_ref, str) and output.raw_output_ref.strip()
-                ):
-                    raise WorkflowServiceError(
-                        "Telemetry collection must return a non-empty raw_output_ref", category="missing_information"
-                    )
-                if target is RoundState.CANDIDATE_EXECUTED:
-                    record = self.manager.get_round(round_id)
-                    if "baseline_match_set" not in record.artifacts and "baseline_match_set" not in output.messages:
-                        raise WorkflowServiceError(
-                            "Candidate execution must provide baseline_match_set when evidence verification did not",
-                            category="missing_information",
-                        )
-                self.inputs.accept_step_result(
+                error_message = make_error_response(
+                    category,
+                    str(error) or error.__class__.__name__,
+                    task_id=round_id,
+                    retryable=retryable,
+                    details=getattr(error, "details", {"exception_type": error.__class__.__name__}),
+                )
+                self.inputs.accept_error_response(
                     round_id,
-                    target,
-                    output.messages,
-                    raw_output_ref=output.raw_output_ref,
-                    detail=output.detail,
+                    error_message,
+                    raw_output_ref=output.raw_output_ref if isinstance(output, WorkflowStepOutput) else None,
+                    error_received_at=finished_at,
                     audit_context={
                         **audit_context,
-                        "model_id": output.model_id,
-                        "raw_output": _audit_raw_output(output)[0],
-                        "raw_output_source": _audit_raw_output(output)[1],
-                        "execution_refs": tuple(_find_execution_refs(output.messages)),
-                        "decision": (
-                            output.messages.get("judge_result", {}).get("decision")
-                            if isinstance(output.messages.get("judge_result"), Mapping) else None
-                        ),
+                        "raw_output": _audit_raw_output(output)[0] if isinstance(output, WorkflowStepOutput) else None,
+                        "raw_output_source": _audit_raw_output(output)[1] if isinstance(output, WorkflowStepOutput) else None,
+                        "model_id": output.model_id if isinstance(output, WorkflowStepOutput) else None,
                     },
                 )
-                return
-            except WorkflowAuditError:
+            except ComponentFailure as failure:
+                if failure.retryable:
+                    return self._run_step(round_id, target, operation)
                 raise
-            except ComponentFailure as exc:
-                self._record_component_failure(
-                    round_id, target, attempt, correlation_id, component, before,
-                    input_payload, input_artifact_refs, exc, output,
-                )
-                if exc.retryable:
-                    continue
-                raise
-            except Exception as exc:
-                current = self.manager.get_round(round_id)
-                attempt_still_running = any(
-                    item.state is target and item.outcome == "running"
-                    for item in current.attempt_log
-                )
-                if not attempt_still_running:
-                    raise WorkflowPersistenceError(
-                        f"Persistence failed after the {target.value} attempt was finalized; "
-                        "resume the round from its stored state"
-                    ) from exc
-                self._record_component_failure(
-                    round_id, target, attempt, correlation_id, component, before,
-                    input_payload, input_artifact_refs, exc, output,
-                )
-                category = getattr(exc, "category", getattr(exc, "error_category", "internal"))
-                retryable = getattr(exc, "retryable", False)
-                if category not in {"validation", "missing_information", "dependency", "timeout", "internal"}:
-                    category = "internal"
-                    retryable = False
-                try:
-                    error = make_error_response(
-                        category,
-                        str(exc) or exc.__class__.__name__,
-                        task_id=round_id,
-                        retryable=bool(retryable),
-                        details=getattr(exc, "details", {"exception_type": exc.__class__.__name__}),
-                    )
-                    self.inputs.accept_error_response(
-                        round_id, error,
-                        raw_output_ref=output.raw_output_ref if output is not None else None,
-                        audit_context={
-                            **audit_context,
-                            "raw_output": _audit_raw_output(output)[0] if output is not None else None,
-                            "raw_output_source": _audit_raw_output(output)[1] if output is not None else None,
-                            "model_id": output.model_id if output is not None else None,
-                        },
-                    )
-                except ComponentFailure as failure:
-                    if failure.retryable:
-                        continue
-                    raise
+
+    def _close_timed_out_step(
+        self,
+        round_id: str,
+        target: RoundState,
+        attempt: int,
+        correlation_id: str,
+        component: str,
+        before: Any,
+        input_payload: Mapping[str, Any],
+        input_artifact_refs: Mapping[str, str],
+        *,
+        output: Optional[WorkflowStepOutput],
+        message: str,
+    ) -> None:
+        record = self.manager.get_round(round_id)
+        if not is_terminal(record.state):
+            self.manager.fail(
+                round_id,
+                category="timeout",
+                message=message,
+                retryable=False,
+                details={
+                    "state": target.value,
+                    "attempt": attempt,
+                    "step_timeout_seconds": before.config.step_timeout_seconds,
+                    "completion_unknown": True,
+                },
+            )
+            record = self.manager.get_round(round_id)
+        error = WorkflowServiceError(message, category="timeout", retryable=False)
+        self._record_component_failure(
+            round_id,
+            target,
+            attempt,
+            correlation_id,
+            component,
+            before,
+            input_payload,
+            input_artifact_refs,
+            error,
+            output,
+        )
+        self._record_terminal(record)
 
     def _record_component_failure(
         self, round_id: str, target: RoundState, attempt: int, correlation_id: str,
@@ -369,24 +547,28 @@ class RoundWorkflow:
             )
         return self.artifacts.load(contract or name, reference)
 
-    def _red(self, round_id: str) -> WorkflowInvocation:
+    def _red(self, round_id: str, execution_context: WorkflowExecutionContext) -> WorkflowInvocation:
         payload = self.outputs.build_red_input(round_id)
         red_inputs = self.artifacts.find_by_task("red_input", round_id)
         red_ref = next((reference for reference, value in red_inputs if value == payload), None)
         input_refs = {"red_input": red_ref} if red_ref else {}
         return WorkflowInvocation(
             "red_role", payload,
-            lambda: _as_step_output(self.services.red.run(payload), "red_proposal"),
+            lambda context: _as_step_output(
+                self.services.red.run(payload, execution_context=context), "red_proposal"
+            ),
             input_artifact_refs=input_refs,
         )
 
-    def _collect_telemetry(self, round_id: str) -> WorkflowInvocation:
+    def _collect_telemetry(self, round_id: str, execution_context: WorkflowExecutionContext) -> WorkflowInvocation:
         request = self._request(round_id)
         red = self._artifact(round_id, "red_proposal")
         return WorkflowInvocation("platform", {"round_request": request, "red_proposal": red},
-                                  lambda: self.services.platform.collect_telemetry(request, red))
+                                  lambda context: self.services.platform.collect_telemetry(
+                                      request, red, execution_context=context
+                                  ))
 
-    def _verify_evidence(self, round_id: str) -> WorkflowInvocation:
+    def _verify_evidence(self, round_id: str, execution_context: WorkflowExecutionContext) -> WorkflowInvocation:
         record = self.manager.get_round(round_id)
         attempt = next((a for a in reversed(record.attempt_log) if a.state is RoundState.TELEMETRY_COLLECTED and a.outcome == "succeeded"), None)
         if attempt is None or not attempt.raw_output_ref:
@@ -398,9 +580,11 @@ class RoundWorkflow:
         payload = {"round_request": request, "red_proposal": red,
                    "telemetry_raw_output_ref": attempt.raw_output_ref}
         return WorkflowInvocation("platform", payload,
-                                  lambda: self.services.platform.verify_evidence(request, red, attempt.raw_output_ref))
+                                  lambda context: self.services.platform.verify_evidence(
+                                      request, red, attempt.raw_output_ref, execution_context=context
+                                  ))
 
-    def _blue(self, round_id: str) -> WorkflowInvocation:
+    def _blue(self, round_id: str, execution_context: WorkflowExecutionContext) -> WorkflowInvocation:
         record = self.manager.get_round(round_id)
         artifacts = {
             name: self._artifact(round_id, name, contract)
@@ -411,7 +595,9 @@ class RoundWorkflow:
                 ("baseline_match_set", "match_set"),
             ) if name in record.artifacts
         }
-        context = self.services.platform.build_blue_context(self._request(round_id), artifacts)
+        context = self.services.platform.build_blue_context(
+            self._request(round_id), artifacts, execution_context=execution_context
+        )
         if not isinstance(context, BlueInputContext):
             raise WorkflowServiceError("Platform build_blue_context must return BlueInputContext", category="internal")
         payload = self.outputs.build_blue_input(
@@ -423,10 +609,10 @@ class RoundWorkflow:
         )
         snapshot = {"round_request": self._request(round_id), "artifact_payloads": artifacts,
                     "blue_input": payload}
-        return WorkflowInvocation("blue_role", snapshot, lambda: _as_step_output(
-            self.services.blue.run(payload), "blue_proposal"))
+        return WorkflowInvocation("blue_role", snapshot, lambda execution_context: _as_step_output(
+            self.services.blue.run(payload, execution_context=execution_context), "blue_proposal"))
 
-    def _execute_candidate(self, round_id: str) -> WorkflowInvocation:
+    def _execute_candidate(self, round_id: str, execution_context: WorkflowExecutionContext) -> WorkflowInvocation:
         record = self.manager.get_round(round_id)
         baseline = (
             self._artifact(round_id, "baseline_match_set", "match_set")
@@ -436,8 +622,10 @@ class RoundWorkflow:
         blue = self._artifact(round_id, "blue_proposal")
         request = self._request(round_id)
         payload = {"round_request": request, "blue_proposal": blue, "baseline_match_set": baseline}
-        def invoke() -> WorkflowStepOutput:
-            result = self.services.platform.execute_candidate(request, blue, baseline)
+        def invoke(execution_context: WorkflowExecutionContext) -> WorkflowStepOutput:
+            result = self.services.platform.execute_candidate(
+                request, blue, baseline, execution_context=execution_context
+            )
             if not isinstance(result, WorkflowStepOutput):
                 raise WorkflowServiceError("Platform execute_candidate must return WorkflowStepOutput", category="internal")
             if baseline is not None and "baseline_match_set" in result.messages:
@@ -445,10 +633,12 @@ class RoundWorkflow:
             return result
         return WorkflowInvocation("platform", payload, invoke)
 
-    def _judge(self, round_id: str) -> WorkflowInvocation:
+    def _judge(self, round_id: str, execution_context: WorkflowExecutionContext) -> WorkflowInvocation:
         payload = self.outputs.build_judge_input(round_id)
         return WorkflowInvocation("deterministic_judge", {"judge_input": payload},
-                                  lambda: _as_step_output(self.services.judge.run(payload), "judge_result"))
+                                  lambda context: _as_step_output(
+                                      self.services.judge.run(payload, execution_context=context), "judge_result"
+                                  ))
 
 
 def _as_step_output(value: Any, artifact_name: str) -> WorkflowStepOutput:

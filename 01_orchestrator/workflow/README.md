@@ -38,12 +38,25 @@ telemetry collection, evidence verification, and candidate execution. See
 in order. `run_open_round(round_id)` continues a saved nonterminal round when
 there is no active attempt. Retryable failures are persisted through the
 `error_response` contract and retried within the frozen attempt limit. A
-nonretryable failure closes the round. A process crash can leave an attempt
-marked `running`; stale-attempt recovery is not implemented yet.
+nonretryable failure closes the round. If a process restarts with a running
+attempt, the workflow will not dispatch a duplicate call; it blocks until the
+step deadline, then closes the round as timed out with completion marked
+unknown.
 
-Step timeouts are checked when results or transitions are accepted. Service
-calls are synchronous and are not cancelled when the timeout expires, so this
-is not a hard limit on how long a blocked call can occupy the workflow.
+Each service call runs in a bounded daemon worker. At the step deadline the
+workflow returns, signals cancellation through `WorkflowExecutionContext`,
+closes the round as nonretryable, and discards any late result before artifact
+validation or persistence. Python cannot forcibly stop a synchronous function
+that ignores cancellation, so service implementations must apply the supplied
+deadline/cancellation signal to their own network and subprocess operations.
+Use `execution_context.raise_if_cancelled()` before side effects and between
+blocking operations, set each client request timeout from
+`execution_context.remaining_seconds`, and pass its idempotency key to
+side-effecting services.
+There are at most eight in-flight calls per `RoundWorkflow` by default; set
+`max_in_flight_calls` to change that cap. Each attempt receives a stable
+idempotency key (`autosoc:<round_id>:<state>`) so external side effects can
+deduplicate an ambiguous completion.
 
 ## Audit and artifacts
 
@@ -53,8 +66,10 @@ attempts, state transitions, validation results, execution references,
 component output, errors, and Judge decisions. Contract payloads remain in
 the contract artifact store. Exact-payload retries reuse existing artifact
 references; the round record only treats artifacts attached to its transition
-history as accepted. A failed multi-artifact write can still leave unreferenced
-documents; cleanup or transaction handling is not implemented.
+history as accepted. Newly inserted artifacts are deleted when a later bundle
+save or known state transition fails. Mongo writes across contract collections
+and the round record are not transactional, so ambiguous network failures can
+still leave an unreferenced document.
 
 Mongo audit writes use the shared repository's `audit_record` mapping. The
 repository currently warns that no audit-record schema is published and

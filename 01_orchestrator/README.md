@@ -85,22 +85,27 @@ feedback record, audit events, and references to those records. `RoundManager`
 is authoritative for the round's state and transition history.
 
 The workflow retries classified retryable failures up to the frozen per-step
-limit. Step timeouts are detected by the round manager, but a timed-out
-synchronous service call is not forcibly cancelled. See the production gaps
-below before relying on the timeout as a hard execution bound.
+limit. Calls receive a deadline, cancellation signal, and stable idempotency
+key; late results are discarded and a timed-out round is closed as
+nonretryable. Python cannot forcibly stop a synchronous service call that
+ignores cancellation, so injected services must enforce the deadline in their
+own network and subprocess operations. See the workflow README for details.
 
 ## Current production gaps
 
 - **Real service composition (item 4):** production Red, Blue, Judge, and
   Platform clients are not bound in this folder. An application composition
   must inject them and provide Platform's approved-search authorization.
-- **Timeout enforcement (item 6):** the manager detects an expired step, but
-  the workflow cannot stop a synchronous call that is still blocked.
-- **Restart recovery (item 7):** a process crash can leave an attempt marked
-  `running`; there is no stale-attempt recovery policy yet.
-- **Partial writes (item 8):** exact-payload retries reuse saved artifacts,
-  but failed multi-document writes can leave unreferenced Mongo documents.
-  No cleanup or transaction strategy is implemented.
+- **Service cancellation:** the workflow signals cancellation at timeout, but
+  injected services must honor it to stop their own blocked operations.
+- **Restart recovery:** a process restart with an unexpired attempt blocks
+  duplicate dispatch; after its deadline the round is closed as timed out.
+  External completion is still unknown, so recovery deliberately does not
+  replay that operation.
+- **Partial writes:** artifacts written before a known bundle-save or state-
+  transition failure are deleted before retry. There is no cross-collection
+  Mongo transaction; a network failure with an ambiguous insert/commit result
+  can still leave an unreferenced document.
 - **Audit store selection (item 9):** `create_mongo_workflow()` selects Mongo
   audit storage. A caller that builds Mongo stores through the lower-level
   `create_workflow()` must explicitly supply a Mongo audit writer or audit

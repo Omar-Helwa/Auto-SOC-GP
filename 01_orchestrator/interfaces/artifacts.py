@@ -33,6 +33,9 @@ class ContractArtifactStore(Protocol):
     def find_by_task(self, contract: str, task_id: str) -> list[tuple[str, dict]]:
         """Return (reference, payload) pairs for a contract's task_id."""
 
+    def delete(self, contract: str, reference: str) -> None:
+        """Delete a newly written artifact while rolling back a partial save."""
+
 
 def save_once(store: ContractArtifactStore, contract: str, payload: Mapping[str, Any]) -> str:
     """Reuse an identical task artifact on retry; otherwise append it once.
@@ -40,13 +43,21 @@ def save_once(store: ContractArtifactStore, contract: str, payload: Mapping[str,
     This makes replay after a partial multi-artifact write idempotent without
     changing the immutable contract payload or its Mongo schema.
     """
+    reference, _created = save_once_tracked(store, contract, payload)
+    return reference
+
+
+def save_once_tracked(
+    store: ContractArtifactStore, contract: str, payload: Mapping[str, Any]
+) -> tuple[str, bool]:
+    """Return the stable reference and whether this call created the document."""
     task_id = payload.get("task_id")
     try:
         if isinstance(task_id, str) and task_id.strip():
             for reference, existing in store.find_by_task(contract, task_id):
                 if existing == dict(payload):
-                    return reference
-        return store.save(contract, payload)
+                    return reference, False
+        return store.save(contract, payload), True
     except ArtifactPersistenceError:
         raise
     except Exception as exc:
@@ -88,6 +99,15 @@ class InMemoryArtifactStore:
                 if stored_contract == contract and payload.get("task_id") == task_id
             ]
         return rows
+
+    def delete(self, contract: str, reference: str) -> None:
+        with self._lock:
+            stored = self._documents.get(reference)
+            if stored is None:
+                return
+            if stored[0] != contract:
+                raise ArtifactNotFound(f"Reference does not identify a {contract} artifact")
+            del self._documents[reference]
 
 
 class MongoContractArtifactStore:
@@ -134,3 +154,18 @@ class MongoContractArtifactStore:
             reference = f"mongo://{contract}/{object_id}"
             results.append((reference, copy_message(document)))
         return results
+
+    def delete(self, contract: str, reference: str) -> None:
+        prefix = f"mongo://{contract}/"
+        if not isinstance(reference, str) or not reference.startswith(prefix):
+            raise ArtifactNotFound(f"Reference does not identify a Mongo {contract} artifact")
+        raw_id = reference[len(prefix):]
+        try:
+            from bson import ObjectId
+
+            object_id = ObjectId(raw_id)
+        except (ImportError, TypeError, ValueError) as exc:
+            raise ArtifactNotFound(f"Invalid Mongo artifact reference {reference!r}") from exc
+        result = self._repository.collection_for(contract).delete_one({"_id": object_id})
+        if result.deleted_count not in (0, 1):
+            raise ArtifactPersistenceError(f"Unexpected delete count for {reference!r}", retryable=False)

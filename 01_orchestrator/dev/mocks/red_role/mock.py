@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from typing import Any, Mapping
 
-from workflow import WorkflowServiceError
+from workflow import WorkflowExecutionContext, WorkflowServiceError
 
 from ..common import clone, load_shared_example
 
@@ -14,9 +14,15 @@ class MockRedRole:
     def __init__(self, scenario: str = "pass"):
         self.scenario = scenario
         self.calls = 0
+        self.execution_contexts: list[WorkflowExecutionContext] = []
 
-    def run(self, red_input: Mapping[str, Any]) -> dict[str, Any]:
+    def run(
+        self, red_input: Mapping[str, Any], *, execution_context: WorkflowExecutionContext
+    ) -> dict[str, Any]:
         self.calls += 1
+        self.execution_contexts.append(execution_context)
+        if self.scenario != "timeout":
+            execution_context.raise_if_cancelled()
         if self.scenario == "retry_exhaustion":
             raise WorkflowServiceError(
                 "Mock Red dependency is unavailable", category="dependency", retryable=True

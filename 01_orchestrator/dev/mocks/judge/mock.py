@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Any, Mapping
+from workflow import WorkflowExecutionContext
 
 from ..common import clone, load_shared_example
 
@@ -13,7 +14,10 @@ class MockJudge:
             raise ValueError(f"Unsupported mock Judge decision: {decision!r}")
         self.decision = decision
 
-    def run(self, judge_input: Mapping[str, Any]) -> dict[str, Any]:
+    def run(
+        self, judge_input: Mapping[str, Any], *, execution_context: WorkflowExecutionContext
+    ) -> dict[str, Any]:
+        execution_context.raise_if_cancelled()
         filenames = {
             "PASS": "valid_judge_result_pass.json",
             "REJECT": "valid_judge_result_reject.json",

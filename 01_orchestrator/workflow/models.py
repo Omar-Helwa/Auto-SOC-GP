@@ -3,7 +3,50 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from threading import Event
+from time import monotonic
 from typing import Any, Callable, Mapping, Optional
+
+
+@dataclass(frozen=True)
+class WorkflowExecutionContext:
+    """Deadline, cancellation signal, and stable idempotency key for one step."""
+
+    deadline_at: datetime
+    idempotency_key: str
+    _deadline_monotonic: float = field(repr=False, compare=False)
+    cancellation_event: Event = field(default_factory=Event, repr=False, compare=False)
+
+    @classmethod
+    def create(cls, deadline_at: datetime, idempotency_key: str, timeout_seconds: float):
+        return cls(
+            deadline_at=deadline_at.astimezone(timezone.utc),
+            idempotency_key=idempotency_key,
+            _deadline_monotonic=monotonic() + max(0.0, timeout_seconds),
+        )
+
+    @property
+    def remaining_seconds(self) -> float:
+        return max(0.0, self._deadline_monotonic - monotonic())
+
+    @property
+    def cancelled(self) -> bool:
+        return self.cancellation_event.is_set()
+
+    def cancel(self) -> None:
+        self.cancellation_event.set()
+
+    def raise_if_cancelled(self) -> None:
+        """Fail a cooperative service call once it has been cancelled or expired."""
+        if self.cancelled or self.remaining_seconds <= 0:
+            from .errors import WorkflowServiceError
+
+            raise WorkflowServiceError(
+                "Workflow service call was cancelled or exceeded its deadline",
+                category="timeout",
+                retryable=False,
+            )
 
 
 @dataclass(frozen=True)
@@ -31,7 +74,7 @@ class WorkflowInvocation:
 
     component: str
     input_payload: Mapping[str, Any]
-    invoke: Callable[[], Any]
+    invoke: Callable[[WorkflowExecutionContext], Any]
     input_artifact_refs: Mapping[str, str] = field(default_factory=dict)
 
 

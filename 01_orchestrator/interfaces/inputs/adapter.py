@@ -2,12 +2,20 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any, Mapping, Optional
 
-from ..artifacts import ContractArtifactStore, save_once
+from ..artifacts import ArtifactPersistenceError, ContractArtifactStore, save_once, save_once_tracked
 from ..validation import ContractValidationError, InterfaceError, InterfaceValidator
 from round_management.states import RoundState, next_forward_state
-from round_management.errors import DuplicateRoundError, RoundNotFoundError
+from round_management.errors import (
+    ConcurrencyError,
+    DuplicateRoundError,
+    IntegrityError,
+    InvalidTransitionError,
+    RoundNotFoundError,
+    RoundTimedOutError,
+)
 from round_management.models import RoundConfig
 from ..outputs.cross_contract import IncompleteEvidenceError, InvalidCrossContract, validate_judge_evidence
 
@@ -118,6 +126,7 @@ class OrchestratorInputAdapter:
         raw_output_ref: Optional[str] = None,
         detail: str = "",
         audit_context: Optional[Mapping[str, Any]] = None,
+        result_received_at: Optional[datetime | str] = None,
     ):
         """Validate/persist one step's result, then advance the existing round.
 
@@ -142,6 +151,8 @@ class OrchestratorInputAdapter:
                 {"expected_state": expected_state.value, "received_state": state.value},
             )
         self._require_running_attempt(round_id, state)
+        if self.manager.enforce_timeout(round_id, observed_at=result_received_at):
+            raise RoundTimedOutError(f"Result for {state.value} arrived after the step deadline")
 
         supplied = dict(messages or {})
         permitted = _STATE_ARTIFACTS.get(state)
@@ -219,15 +230,44 @@ class OrchestratorInputAdapter:
                 )
 
         references: dict[str, str] = {}
-        for artifact_name, payload in validated.items():
-            contract = _ARTIFACT_CONTRACTS[artifact_name]
-            reference = save_once(self.artifacts, contract, payload)
-            if not isinstance(reference, str) or not reference.strip():
-                raise InterfaceError(f"Artifact store returned an invalid reference for {contract}")
-            references[artifact_name] = reference
+        newly_saved: list[tuple[str, str]] = []
+        try:
+            for artifact_name, payload in validated.items():
+                contract = _ARTIFACT_CONTRACTS[artifact_name]
+                reference, created = save_once_tracked(self.artifacts, contract, payload)
+                if not isinstance(reference, str) or not reference.strip():
+                    raise InterfaceError(f"Artifact store returned an invalid reference for {contract}")
+                references[artifact_name] = reference
+                if created:
+                    newly_saved.append((contract, reference))
+        except Exception as save_error:
+            cleanup_errors = []
+            for contract, reference in reversed(newly_saved):
+                try:
+                    self.artifacts.delete(contract, reference)
+                except Exception as cleanup_error:
+                    cleanup_errors.append(str(cleanup_error))
+            if cleanup_errors:
+                raise ArtifactPersistenceError(
+                    "Artifact bundle save failed and rollback was incomplete: "
+                    + "; ".join(cleanup_errors),
+                    category="dependency",
+                    retryable=False,
+                ) from save_error
+            raise
 
-        self.manager.finish_attempt(round_id, "succeeded", raw_output_ref=raw_output_ref)
-        accepted = self.manager.advance(round_id, state, detail=detail, artifacts=references)
+        try:
+            accepted = self.manager.accept_attempt_result(
+                round_id, state, detail=detail, artifacts=references,
+                raw_output_ref=raw_output_ref, observed_at=result_received_at,
+            )
+        except (ConcurrencyError, IntegrityError, InvalidTransitionError, RoundTimedOutError):
+            # A known failed transition means these newly inserted documents
+            # were never made reachable from the round. Reused artifacts are
+            # deliberately preserved.
+            for contract, reference in reversed(newly_saved):
+                self.artifacts.delete(contract, reference)
+            raise
         self._audit(
             "component_call_completed", round_id, audit_context=audit_context,
             step_state=state.value,
@@ -253,6 +293,7 @@ class OrchestratorInputAdapter:
         *,
         raw_output_ref: Optional[str] = None,
         audit_context: Optional[Mapping[str, Any]] = None,
+        error_received_at: Optional[datetime | str] = None,
     ):
         """Persist a component error, preserving retry/failure policy in the round."""
         record = self.manager.get_round(round_id)
@@ -261,6 +302,8 @@ class OrchestratorInputAdapter:
         except ValueError as exc:
             raise InterfaceError(f"Round {round_id} has no active component step") from exc
         self._require_running_attempt(round_id, target)
+        if self.manager.enforce_timeout(round_id, observed_at=error_received_at):
+            raise RoundTimedOutError(f"Error response for {target.value} arrived after the step deadline")
         try:
             message = self.validator.validate("error_response", error_response)
             if message.get("task_id") not in (None, round_id):
@@ -277,12 +320,16 @@ class OrchestratorInputAdapter:
         reference = self.artifacts.save("error_response", message)
         category = message["category"]
         retryable = message["retryable"]
+        if category == "timeout":
+            retryable = False
+            message["retryable"] = False
         self.manager.finish_attempt(
             round_id,
             "failed",
             error=message["message"],
             error_category=category,
             raw_output_ref=raw_output_ref or reference,
+            observed_at=error_received_at,
         )
         current = self.manager.get_round(round_id)
         if not retryable and current.state not in (RoundState.FAILED, RoundState.INCONCLUSIVE, RoundState.COMPLETED):
