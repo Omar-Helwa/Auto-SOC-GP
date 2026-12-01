@@ -198,8 +198,9 @@ Options:
 
 With a hosted provider (`xai`, `groq`), Blue would send the projected
 fields of Splunk-measured events to that provider. The runner refuses
-this when any label has `source` other than `public_dataset`. For
-public-dataset-only sets, it requires
+this when any label has `source` other than `public_dataset`, unless you
+pass `--allow-lab-telemetry-to-hosted-model` (which also covers public
+data). For public-dataset-only sets, it requires
 `--allow-public-telemetry-to-hosted-model`. Credentials are read from the
 environment and are never printed.
 

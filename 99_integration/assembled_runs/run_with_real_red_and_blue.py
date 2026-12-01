@@ -48,6 +48,9 @@ from shared_services.controller.services import (  # noqa: E402
 CONTRACTS = REPO_ROOT / "00_shared_contracts"
 DEFAULT_EVALUATION_SET = "evalset-demo-lsass-v1"
 HOSTED_PROVIDERS = ("xai", "grok", "groq")
+# Red prompt for assembled rounds; 0.2.0 avoids attack wording that the Red
+# safety check rejects. Recorded in the round request and the proposal.
+RED_PROMPT_VERSION = "red-system@0.2.0"
 
 # Platform-owned edit constraints for detections with a prepared demo set.
 # Other detections need --edit-constraints.
@@ -93,7 +96,8 @@ def build_round_request(
     """Freeze a round request from a prepared evaluation set and the shared template.
 
     The detection and dataset identity come from the prepared set; benign
-    constraints, criteria, and prompt versions come from the shared example.
+    constraints, criteria, and the Blue prompt version come from the shared example;
+    the Red prompt version is RED_PROMPT_VERSION.
     Labels are not read for content here and are never modified.
     """
     set_dir = prepared_root / evaluation_set_id
@@ -112,6 +116,7 @@ def build_round_request(
     request["detection"] = detection
     request["dataset"] = dict(labels["dataset"])
     request["versions"]["model_id"] = model_id
+    request["versions"]["red_prompt"] = RED_PROMPT_VERSION
     return request
 
 
@@ -123,14 +128,19 @@ def _model_id(provider: str) -> str:
     return "mock-and-deterministic"
 
 
-def _hosted_model_refusal(provider: str, label_sources: list[str], allow_public: bool) -> str | None:
+def _hosted_model_refusal(
+    provider: str, label_sources: list[str], allow_public: bool, allow_lab: bool = False
+) -> str | None:
     """Explain why Splunk-measured telemetry may not go to a hosted model, if so."""
     if provider not in HOSTED_PROVIDERS:
         return None
     if set(label_sources) != {"public_dataset"}:
+        if allow_lab:
+            return None
         return (
             "the frozen set contains non-public (lab) telemetry; Blue would send its fields "
-            "to a hosted model. Use --provider none or mock."
+            "to a hosted model. Pass --allow-lab-telemetry-to-hosted-model to confirm, "
+            "or use --provider none or mock."
         )
     if not allow_public:
         return (
@@ -159,6 +169,9 @@ def main(argv: list[str] | None = None) -> int:
                         help="Splunk earliest_time for every search (default: all time)")
     parser.add_argument("--latest-time", default="now")
     parser.add_argument("--allow-public-telemetry-to-hosted-model", action="store_true")
+    parser.add_argument("--allow-lab-telemetry-to-hosted-model", action="store_true",
+                        help="Confirm that lab (non-public) telemetry fields may be sent to the "
+                             "hosted provider; implies the public-dataset confirmation")
     parser.add_argument("--preflight-only", action="store_true",
                         help="Check configuration, labels, and rule scope; no network calls")
     args = parser.parse_args(argv)
@@ -203,8 +216,12 @@ def main(argv: list[str] | None = None) -> int:
         print("No round was opened and no Splunk search was requested.")
         return 2
     refusal = _hosted_model_refusal(
-        provider, readiness["label_sources"], args.allow_public_telemetry_to_hosted_model
+        provider, readiness["label_sources"],
+        args.allow_public_telemetry_to_hosted_model or args.allow_lab_telemetry_to_hosted_model,
+        args.allow_lab_telemetry_to_hosted_model,
     )
+    if provider in HOSTED_PROVIDERS and args.allow_lab_telemetry_to_hosted_model:
+        print(f"WARNING: lab telemetry fields may be sent to hosted provider {provider!r}.")
     if refusal:
         print(f"Refusing provider {provider!r}: {refusal}")
         return 2

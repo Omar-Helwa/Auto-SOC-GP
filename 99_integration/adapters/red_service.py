@@ -32,17 +32,25 @@ def _ensure_red_on_path() -> None:
             sys.path.insert(0, sp)
 
 
-def build_red_service(gateway=None, *, provider: str | None = None) -> CallableService:
+HOSTED_MODEL_ATTEMPTS = 3
+
+
+def build_red_service(
+    gateway=None, *, provider: str | None = None, max_attempts: int | None = None
+) -> CallableService:
     """Return a Service backed by the real RedRole.
 
     ``gateway`` is any ModelGateway. If omitted, the Red component's mock
-    gateway is used unless a Platform provider is configured.
+    gateway is used unless a Platform provider is configured. With a hosted
+    provider, Red re-asks the model up to ``HOSTED_MODEL_ATTEMPTS`` times when
+    its output fails parsing or the bounds/safety check.
     """
     _ensure_red_on_path()
     if str(ADAPTER_ROOT) not in sys.path:
         sys.path.append(str(ADAPTER_ROOT))
     from interfaces.red_role import RedRole  # from 02_red_role
 
+    hosted = False
     if gateway is None:
         selected_provider = (
             provider or os.environ.get("AUTOSOC_MODEL_PROVIDER") or ""
@@ -51,12 +59,15 @@ def build_red_service(gateway=None, *, provider: str | None = None) -> CallableS
             from model_gateway_service import build_platform_gateway, for_red
 
             gateway = for_red(build_platform_gateway(selected_provider))
+            hosted = True
         else:
             from mock_gateway import MockModelGateway  # from 02_red_role/dev/mocks
 
             gateway = MockModelGateway(mode="normal")
 
-    red = RedRole(gateway)
+    if max_attempts is None:
+        max_attempts = HOSTED_MODEL_ATTEMPTS if hosted else 1
+    red = RedRole(gateway, max_attempts=max_attempts)
 
     def handle(payload: dict) -> ServiceResult:
         result = red.run(payload)

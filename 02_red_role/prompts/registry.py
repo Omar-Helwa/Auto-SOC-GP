@@ -35,6 +35,13 @@ PROMPT_VERSIONS: dict[str, PromptTemplates] = {
         system_file="red_system.v0_1_0.md",
         task_file="red_task.v0_1_0.md",
     ),
+    # 0.2.0: forbids attack-technique wording and disclaimers (which tripped the
+    # safety deny-list) and forbids touching LSASS-style process memory.
+    "red-system@0.2.0": PromptTemplates(
+        version="red-system@0.2.0",
+        system_file="red_system.v0_2_0.md",
+        task_file="red_task.v0_2_0.md",
+    ),
 }
 
 DEFAULT_PROMPT_VERSION = "red-system@0.1.0"
