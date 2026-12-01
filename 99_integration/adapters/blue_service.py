@@ -3,6 +3,11 @@
 ``build_blue_service`` plugs the real Blue component (03_blue_role, package
 ``autosoc_blue``) into the shared Orchestrator workflow.
 
+``build_blue_workflow_service`` is the same Blue as an Orchestrator ``BlueService``: it returns a
+``WorkflowStepOutput`` with Blue's provenance (model id, prompt version, feedback rounds used) for the
+audit record, and stops at the step deadline. ``RepositoryFeedbackSource`` feeds it the judge's
+verdicts on earlier rounds. A hosted provider needs ``hosted_telemetry_confirmed=True``.
+
 ``blue_input_from_context`` is retained as a development/evidence adapter. The
 Orchestrator owns the workflow order and invokes Blue only after its platform
 service has verified evidence.
@@ -16,9 +21,11 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import importlib
 import json
 import os
 import sys
+import threading
 from pathlib import Path
 
 from shared_services.controller.services import CallableService, ServiceResult
@@ -27,7 +34,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 BLUE_ROOT = REPO_ROOT / "03_blue_role"
 ADAPTER_ROOT = Path(__file__).resolve().parent
 DEFAULT_EVIDENCE_FIXTURE = BLUE_ROOT / "dev" / "fixtures" / "inputs" / "single_fp.json"
-BLUE_PROMPT_VERSION = "blue-system@0.1.0"
+BLUE_PROMPT_VERSION = "blue-system@0.2.0"
 PLATFORM_EVIDENCE_ROLES = {
     "platform_execute",
     "platform_labels",
@@ -49,31 +56,123 @@ def _ensure_blue_importable() -> None:
             sys.path.append(sp)
 
 
+HOSTED_PROVIDERS = ("xai", "grok", "groq")
+# With a hosted provider the model may return unusable output more often; ask again up to this
+# many times (same number as the Red service). Offline providers ask once.
+HOSTED_MODEL_ATTEMPTS = 3
+FEEDBACK_SCAN_LIMIT = 200
+
+
+class HostedTelemetryNotConfirmed(ValueError):
+    """A hosted provider was selected without the operator's telemetry confirmation."""
+
+
+class DeadlineGateway:
+    """Wrap a Blue ModelGateway so no model call starts after the step deadline.
+
+    ``bind(execution_context)`` is called per run by ``BlueWorkflowService``; the context is
+    thread-local, so one service can serve several rounds. Before every model call (the first
+    ask and every retry) it checks the Orchestrator's cancellation/deadline signal, and an
+    expired step surfaces as ``ModelTimeout`` (Blue then answers from its deterministic
+    fallback without further I/O, and the Orchestrator discards a late result).
+    """
+
+    def __init__(self, gateway) -> None:
+        self._gateway = gateway
+        self._local = threading.local()
+
+    def bind(self, execution_context) -> None:
+        self._local.context = execution_context
+
+    def generate(self, system: str, task: str, params: dict | None = None):
+        from autosoc_blue.ports import ModelTimeout
+
+        context = getattr(self._local, "context", None)
+        if context is not None and (context.cancelled or context.remaining_seconds <= 0):
+            raise ModelTimeout("the Orchestrator step deadline passed before the model call")
+        return self._gateway.generate(system, task, params)
+
+
+class RepositoryFeedbackSource:
+    """Blue's read-only view of earlier rounds, over the shared MongoRepository.
+
+    Anything with ``find(contract, query)`` and ``find_by_task(contract, task_id)`` works. For each
+    stored ``feedback_record`` of the same detection (not the current task) it returns the record
+    and that round's ``blue_proposal``. The detection is read from the judge result when it has
+    one (PASS / REJECT) and from the stored Blue proposal otherwise (INCONCLUSIVE has no summary).
+    """
+
+    def __init__(self, repo, *, scan_limit: int = FEEDBACK_SCAN_LIMIT) -> None:
+        self.repo = repo
+        self.scan_limit = scan_limit
+
+    def previous_rounds(self, detection_id: str, *, exclude_task_id: str | None = None) -> list[dict]:
+        records = [r for r in self.repo.find("feedback_record", {}) if r.get("task_id") != exclude_task_id]
+        records.sort(key=lambda r: str(r.get("recorded_at", "")), reverse=True)
+        bundles = []
+        for record in records[: self.scan_limit]:
+            proposals = self.repo.find_by_task("blue_proposal", record["task_id"])
+            proposal = proposals[-1] if proposals else None
+            summary = (record.get("judge_result") or {}).get("evaluation_summary") or {}
+            seen = summary.get("detection_id") or ((proposal or {}).get("detection_under_test") or {}).get("detection_id")
+            if seen == detection_id:
+                bundles.append({"feedback_record": record, "blue_proposal": proposal})
+        return bundles
+
+
+def _selected_provider(provider: str | None) -> str:
+    return (provider or os.environ.get("AUTOSOC_MODEL_PROVIDER") or "").strip().lower()
+
+
+def _build_role(
+    engine=None, *, provider: str | None = None, gateway=None, feedback_source=None,
+    max_attempts: int | None = None, hosted_telemetry_confirmed: bool | None = None,
+):
+    """(BlueRole, deadline-aware gateway or None) for the real Blue component."""
+    _ensure_blue_importable()
+    from autosoc_blue import BlueRole, build_engine
+
+    selected_provider = _selected_provider(provider)
+    deadline_gateway = None
+    if engine is None and (gateway is not None or selected_provider in HOSTED_PROVIDERS):
+        from autosoc_blue.adapters.llm import LLMProposer
+        from autosoc_blue.core.engine import BlueEngine
+
+        hosted = gateway is None  # a gateway injected by the caller is not a hosted provider
+        if hosted and hosted_telemetry_confirmed is not True:
+            # Blue would send the projected fields of Splunk-measured events to the provider.
+            # The runner decides what is allowed (public set + opt-in, or lab opt-in); the
+            # adapter refuses to build a hosted Blue unless that decision was made.
+            raise HostedTelemetryNotConfirmed(
+                f"provider {selected_provider!r} would receive Splunk-measured telemetry fields; "
+                "pass hosted_telemetry_confirmed=True only after the telemetry policy allowed it"
+            )
+        deadline_gateway = DeadlineGateway(for_blue(gateway or build_platform_gateway(selected_provider)))
+        attempts = max_attempts if max_attempts is not None else (HOSTED_MODEL_ATTEMPTS if hosted else 1)
+        engine = BlueEngine(LLMProposer(deadline_gateway, max_attempts=attempts), feedback_source=feedback_source)
+    elif engine is None:
+        engine = build_engine(provider, feedback_source=feedback_source, model_attempts=max_attempts)
+    return BlueRole(engine), deadline_gateway
+
+
 def build_blue_service(
-    engine=None, *, provider: str | None = None, gateway=None
+    engine=None, *, provider: str | None = None, gateway=None, feedback_source=None,
+    max_attempts: int | None = None, hosted_telemetry_confirmed: bool | None = None,
 ) -> CallableService:
     """Return a Service backed by the real BlueRole.
 
     ``engine`` is any BlueEngine. If omitted, one is built from the environment
     (``AUTOSOC_MODEL_PROVIDER`` for Platform-hosted models; otherwise Blue's
     standalone provider selection, which defaults to deterministic).
+
+    ``feedback_source`` (optional) gives Blue the judge's verdicts on earlier rounds of the same
+    detection. ``max_attempts`` is how often the model is asked again when its output is unusable
+    (hosted default 3, as for Red). A hosted provider needs ``hosted_telemetry_confirmed=True``.
     """
-    _ensure_blue_importable()
-    from autosoc_blue import BlueRole, build_engine
-
-    selected_provider = (
-        provider or os.environ.get("AUTOSOC_MODEL_PROVIDER") or ""
-    ).strip().lower()
-    if engine is None and (
-        gateway is not None or selected_provider in ("xai", "grok", "groq")
-    ):
-        from autosoc_blue.adapters.llm import LLMProposer
-        from autosoc_blue.core.engine import BlueEngine
-
-        hosted_gateway = gateway or build_platform_gateway(selected_provider)
-        engine = BlueEngine(LLMProposer(for_blue(hosted_gateway)))
-
-    blue = BlueRole(engine or build_engine(provider))
+    blue, _ = _build_role(
+        engine, provider=provider, gateway=gateway, feedback_source=feedback_source,
+        max_attempts=max_attempts, hosted_telemetry_confirmed=hosted_telemetry_confirmed,
+    )
 
     def handle(payload: dict) -> ServiceResult:
         result = blue.run(payload)
@@ -112,6 +211,73 @@ def _proposer_audit(trace: dict | None) -> tuple[str | None, str]:
     else:
         detail = "Blue produced no accepted proposal: " + " | ".join(failed)
     return model_id, detail[:2000]
+
+
+class BlueWorkflowService:
+    """Blue as an Orchestrator ``BlueService``: ``run(blue_input, *, execution_context)``.
+
+    Unlike ``CallableService`` it returns a ``WorkflowStepOutput``, so the audit record of the
+    step carries Blue's provenance: the model id, the prompt version really used, the earlier
+    rounds whose feedback was used, and every attempt with its status (``raw_output``). It also
+    honours the step deadline: no work starts after it, and no model call is made after it.
+    """
+
+    def __init__(self, role, deadline_gateway: DeadlineGateway | None = None) -> None:
+        self._role = role
+        self._deadline_gateway = deadline_gateway
+
+    def run(self, blue_input, *, execution_context=None):
+        from shared_services.controller.services import ServiceAdapterError
+
+        if execution_context is not None:
+            execution_context.raise_if_cancelled()
+        if self._deadline_gateway is not None:
+            self._deadline_gateway.bind(execution_context)
+        result = self._role.run(dict(blue_input))
+        if "edits" not in result:  # an error_response: same mapping as WorkflowComponentAdapter
+            category = result.get("category")
+            if category not in {"validation", "missing_information", "dependency", "timeout", "internal"}:
+                category = "internal"
+            raise ServiceAdapterError(
+                str(result.get("message") or "Blue returned error_response"),
+                category=category, retryable=result.get("retryable") is True, details=result,
+            )
+        trace = self._role.last_trace or {}
+        used = str(trace.get("proposer_used") or "")
+        provenance = {
+            "proposer_used": used,
+            "prompt_version": trace.get("prompt_version") or result.get("prompt_version"),
+            "feedback_rounds": trace.get("feedback_rounds", []),
+            "notes": trace.get("notes", []),
+            "attempts": [
+                {k: a.get(k) for k in ("proposer", "source", "attempt", "status", "prompt_version", "reasons")
+                 if a.get(k) is not None}
+                for a in trace.get("attempts", [])
+            ],
+        }
+        orchestrator_root = str(REPO_ROOT / "01_orchestrator")
+        if orchestrator_root not in sys.path:
+            sys.path.append(orchestrator_root)  # same namespaced import as platform_service
+        _workflow_models = importlib.import_module("workflow.models")
+        return _workflow_models.WorkflowStepOutput(
+            messages={"blue_proposal": result},
+            raw_output={"blue_proposal": result, "provenance": provenance},
+            model_id=used.split(":", 1)[1] if used.startswith("llm:") else None,
+            detail=f"blue proposal from {used or 'blue'}"
+                   + (f"; learned from rounds {provenance['feedback_rounds']}" if provenance["feedback_rounds"] else ""),
+        )
+
+
+def build_blue_workflow_service(
+    engine=None, *, provider: str | None = None, gateway=None, feedback_source=None,
+    max_attempts: int | None = None, hosted_telemetry_confirmed: bool | None = None,
+) -> BlueWorkflowService:
+    """Same arguments as ``build_blue_service``; returns the audit- and deadline-aware service."""
+    role, deadline_gateway = _build_role(
+        engine, provider=provider, gateway=gateway, feedback_source=feedback_source,
+        max_attempts=max_attempts, hosted_telemetry_confirmed=hosted_telemetry_confirmed,
+    )
+    return BlueWorkflowService(role, deadline_gateway)
 
 
 def blue_input_from_context(ctx: dict, evidence_fixture: Path | str = DEFAULT_EVIDENCE_FIXTURE) -> dict:

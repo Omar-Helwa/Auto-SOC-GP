@@ -42,6 +42,13 @@ Must-detect cases are reviewed attack events. Blue sees only the fields it
 may edit (`allowed_fields`, `attacker_controllable_fields`) plus fields the
 rule references. Other telemetry fields are not passed to Blue.
 
+The round pins `blue-system@0.2.0` as the Blue prompt. The runner wires Blue as a
+workflow service (`build_blue_workflow_service`): it reads the judge's verdicts on earlier
+rounds of the same detection from MongoDB (read-only) so it does not repeat an edit that lost
+an attack or left false positives, and the audit record of the Blue step carries the model id,
+the prompt version used, and the earlier rounds Blue learned from. See
+`03_blue_role/README.md`.
+
 ### Approval binding
 
 `ManualCLIApprovalAuthorizer(require_binding=True)` prompts for every
