@@ -6,8 +6,10 @@ import hashlib
 import json
 
 import pytest
+from pymongo.errors import OperationFailure, ServerSelectionTimeoutError
 
 from shared_services.config import ALL_COLLECTIONS
+from shared_services.datastore import repository as repository_module
 from shared_services.datastore.repository import ContractViolation
 from shared_services.datastore import schema_registry
 
@@ -39,15 +41,38 @@ def test_invalid_red_proposal_is_rejected(repo, red_proposal_example):
     assert repo.count("red_proposal") == 0
 
 
-def test_auxiliary_round_record_without_schema_stores_unvalidated(repo):
-    # Audit and round records are auxiliary Mongo documents, not shared contracts.
+def test_round_record_is_unvalidated_but_audit_record_uses_its_shared_schema(repo):
+    import json
+    from pathlib import Path
+    from shared_services import config
+
     assert {"round_record", "audit_record"} <= set(ALL_COLLECTIONS)
     assert schema_registry.load_schema("round_record") is None
     round_id = repo.save("round_record", {"task_id": "t-9", "state": "created"})
-    audit_id = repo.save("audit_record", {"task_id": "t-9", "event_type": "test_event"})
+    example = Path(config.__file__).resolve().parents[1] / "00_shared_contracts" / "audit_records" / "examples" / "valid_audit_records.json"
+    audit = json.loads(example.read_text(encoding="utf-8"))
+    audit["task_id"] = audit["round_id"] = "t-9"
+    audit_id = repo.save("audit_record", audit)
     assert round_id and audit_id
     assert repo.count("round_record", {"task_id": "t-9"}) == 1
     assert repo.count("audit_record", {"task_id": "t-9"}) == 1
+    with pytest.raises(ContractViolation):
+        repo.save("audit_record", {"task_id": "t-9", "event_type": "test_event"})
+
+
+def test_audit_schema_enforces_uuid_and_timestamp_formats():
+    import json
+    from pathlib import Path
+    from shared_services import config
+    from shared_services.datastore.validation import validate
+
+    example = Path(config.__file__).resolve().parents[1] / "00_shared_contracts" / "audit_records" / "examples" / "valid_audit_records.json"
+    audit = json.loads(example.read_text(encoding="utf-8"))
+    audit["occurred_at"] = "not-a-date-time"
+    assert not validate(audit, "audit_record").ok
+    audit["occurred_at"] = "2026-11-30T10:15:30Z"
+    audit["audit_id"] = "not-a-uuid"
+    assert not validate(audit, "audit_record").ok
 
 
 def test_unknown_contract_raises(repo):
@@ -61,6 +86,7 @@ def test_schema_registry_reports_known_contracts():
     assert "error_response" in available
     assert "match_set" in available
     assert "reviewed_label_set" in available
+    assert "audit_record" in available
     assert "telemetry_evidence" in available
     assert "telemetry_evidence" not in schema_registry.temporary_contracts()
     assert "judge_result" not in schema_registry.missing_contracts()
@@ -174,6 +200,69 @@ def test_telemetry_evidence_shared_schema_validates_writes(repo):
     invalid = dict(evidence, source="not-splunk")
     with pytest.raises(ContractViolation):
         repo.save("telemetry_evidence", invalid)
+
+
+def test_repository_falls_back_to_process_local_mock_on_connection_failure(monkeypatch):
+    class FailedAdmin:
+        def command(self, _command):
+            raise ServerSelectionTimeoutError("unreachable")
+
+    class FailedClient:
+        admin = FailedAdmin()
+
+        def __init__(self):
+            self.closed = False
+
+        def __getitem__(self, _name):
+            return self
+
+        def close(self):
+            self.closed = True
+
+    mongo_client = FailedClient()
+    monkeypatch.setattr(
+        repository_module, "MongoClient", lambda *_args, **_kwargs: mongo_client
+    )
+
+    repo = repository_module.MongoRepository(uri="mongodb://unreachable")
+
+    assert repo.backend == "mongomock"
+    assert mongo_client.closed
+    inserted_id = repo.save(
+        "round_record", {"task_id": "mock-fallback", "state": "created"}
+    )
+    assert repo.count("round_record", {"task_id": "mock-fallback"}) == 1
+    assert inserted_id
+    repo.close()
+
+
+def test_repository_does_not_hide_authentication_failure_with_mock(monkeypatch):
+    error = OperationFailure("authentication failed")
+
+    class FailedAdmin:
+        def command(self, _command):
+            raise error
+
+    class FailedClient:
+        admin = FailedAdmin()
+
+        def __init__(self):
+            self.closed = False
+
+        def __getitem__(self, _name):
+            return self
+
+        def close(self):
+            self.closed = True
+
+    mongo_client = FailedClient()
+    monkeypatch.setattr(
+        repository_module, "MongoClient", lambda *_args, **_kwargs: mongo_client
+    )
+
+    with pytest.raises(OperationFailure, match="authentication failed"):
+        repository_module.MongoRepository(uri="mongodb://bad-auth")
+    assert mongo_client.closed
 
 
 def _valid_telemetry_evidence(task_id):

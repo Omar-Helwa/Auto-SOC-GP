@@ -13,7 +13,7 @@ REPO_ROOT = ORCHESTRATOR_ROOT.parent
 sys.path.insert(0, str(REPO_ROOT))
 
 from dev.mocks import FailOnceArtifactStore, MockWorkflowServices  # noqa: E402
-from interfaces import InMemoryArtifactStore, InterfaceValidator  # noqa: E402
+from orchestrator_interfaces import InMemoryArtifactStore, InterfaceValidator  # noqa: E402
 from round_management import InMemoryRoundStore  # noqa: E402
 from workflow import WorkflowBlockedError, create_workflow  # noqa: E402
 
@@ -89,6 +89,9 @@ class MockWorkflowScenarioTests(unittest.TestCase):
         expected = read_json(FIXTURES / "expected" / "timeout.json")
         self.assertEqual(result.state, expected["terminal_state"])
         self.assertEqual(result.record.outcome, expected["outcome"])
+        self.assertFalse(result.record.error["retryable"])
+        self.assertNotIn("red_proposal", result.record.artifacts)
+        self.assertTrue(_services.red.execution_contexts[0].cancelled)
         self.assertEqual(
             {"red_proposed": [attempt.outcome for attempt in result.record.attempt_log]},
             expected["attempt_outcomes"],
@@ -100,8 +103,8 @@ class MockWorkflowScenarioTests(unittest.TestCase):
         services = MockWorkflowServices("pass")
         run_judge = services.judge.run
 
-        def judge_with_changed_criteria(judge_input):
-            result = run_judge(judge_input)
+        def judge_with_changed_criteria(judge_input, *, execution_context):
+            result = run_judge(judge_input, execution_context=execution_context)
             result["provenance"]["criteria"]["minimum_attack_retention"] = 0.5
             return result
 

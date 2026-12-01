@@ -1,7 +1,8 @@
 /AutoSOC_Architecture_1.docx
 /AutoSOC_Architecture_1.pdf
 /AutoSOC_Data_Flow.pdf
-
+atlas-credentials.env
+.env
 # Python
 __pycache__/
 *.py[cod]
@@ -9,9 +10,16 @@ __pycache__/
 .venv/
 venv/
 
+/05_platform_integrations/labelled_data/original
 # Local dev scratch
 **/dev/temp_outputs/*
 !**/dev/temp_outputs/.gitkeep
 
 # Personal planning notes (not shared)
 02_red_role/TASKS.md
+05_platform_integrations/labelled_data/public_datasets/original
+05_platform_integrations/labelled_data/public_datasets/prepared
+
+
+# Assembled-run Platform evidence (measured telemetry; may be private)
+99_integration/reports/platform_evidence/

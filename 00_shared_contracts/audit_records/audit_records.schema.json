@@ -1,0 +1,189 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "autosoc://contracts/audit_record/0.2.0",
+  "title": "AuditRecord",
+  "description": "An immutable event emitted by the Orchestrator to document a round lifecycle or component interaction. Contract payloads are stored separately and referenced by URI; input snapshots and diagnostic output may be embedded.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "audit_record_version",
+    "audit_id",
+    "task_id",
+    "round_id",
+    "event_type",
+    "occurred_at",
+    "versions",
+    "output_contract_versions",
+    "input_artifact_refs",
+    "output_contracts",
+    "output_artifact_refs",
+    "execution_refs"
+  ],
+  "properties": {
+    "audit_record_version": {
+      "type": "string",
+      "const": "0.2.0"
+    },
+    "audit_id": {
+      "type": "string",
+      "format": "uuid",
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "task_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "round_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Round identifier; currently equal to task_id."
+    },
+    "event_type": {
+      "type": "string",
+      "enum": [
+        "round_opened",
+        "round_closed",
+        "outbound_input_prepared",
+        "component_input_prepared",
+        "component_call_started",
+        "component_call_completed",
+        "component_call_failed",
+        "component_output_rejected",
+        "error_response_persisted"
+      ]
+    },
+    "occurred_at": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$"
+    },
+    "correlation_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "component": {
+      "type": "string",
+      "minLength": 1
+    },
+    "step_state": {
+      "type": "string",
+      "enum": [
+        "created",
+        "red_proposed",
+        "telemetry_collected",
+        "evidence_verified",
+        "blue_proposed",
+        "candidate_executed",
+        "judged",
+        "completed",
+        "failed",
+        "inconclusive"
+      ]
+    },
+    "attempt": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "based_on_transition_sequence": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "transition_sequence": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "created",
+        "red_proposed",
+        "telemetry_collected",
+        "evidence_verified",
+        "blue_proposed",
+        "candidate_executed",
+        "judged",
+        "completed",
+        "failed",
+        "inconclusive",
+        "started",
+        "validated",
+        "succeeded",
+        "accepted",
+        "rejected"
+      ]
+    },
+    "versions": {
+      "$ref": "#/$defs/stringMap"
+    },
+    "model_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "input_contract": {
+      "type": "string",
+      "minLength": 1
+    },
+    "input_contract_version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "input_artifact_refs": {
+      "$ref": "#/$defs/stringMap"
+    },
+    "input_payload": {
+      "type": "object"
+    },
+    "output_contracts": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "uniqueItems": true
+    },
+    "output_contract_versions": {
+      "$ref": "#/$defs/stringMap"
+    },
+    "output_artifact_refs": {
+      "$ref": "#/$defs/stringMap"
+    },
+    "raw_output": {},
+    "raw_output_source": {
+      "type": "string",
+      "minLength": 1
+    },
+    "raw_output_ref": {
+      "type": "string",
+      "minLength": 1
+    },
+    "validation": {
+      "type": "object"
+    },
+    "execution_refs": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "uniqueItems": true
+    },
+    "decision": {
+      "type": "object"
+    },
+    "error": {
+      "type": "object"
+    },
+    "detail": {
+      "type": "string"
+    }
+  },
+  "$defs": {
+    "stringMap": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string",
+        "minLength": 1
+      }
+    }
+  }
+}

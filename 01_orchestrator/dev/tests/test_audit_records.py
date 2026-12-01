@@ -15,9 +15,9 @@ from audit_records import (
     InMemoryAuditRecordStore,
     MongoAuditRecordStore,
 )
-from interfaces import InMemoryArtifactStore
-from interfaces.inputs import OrchestratorInputAdapter
-from interfaces.outputs import OrchestratorOutputAdapter
+from orchestrator_interfaces import InMemoryArtifactStore
+from orchestrator_interfaces.inputs import OrchestratorInputAdapter
+from orchestrator_interfaces.outputs import OrchestratorOutputAdapter
 from round_management import InMemoryRoundStore, RoundManager
 from workflow import RoundWorkflow, WorkflowServiceError, WorkflowStepOutput
 
@@ -100,7 +100,7 @@ class AuditRecordTests(unittest.TestCase):
         inputs = OrchestratorInputAdapter(manager, artifacts, validator)
         outputs = OrchestratorOutputAdapter(manager, artifacts, validator)
         audit_store = InMemoryAuditRecordStore()
-        services = SimpleNamespace(red=SimpleNamespace(run=lambda _payload: WorkflowStepOutput(
+        services = SimpleNamespace(red=SimpleNamespace(run=lambda _payload, *, execution_context: WorkflowStepOutput(
             messages={"red_proposal": {"task_id": "wrong-round", "contract_version": "0.1.0"}},
             raw_output="original model response",
             model_id="test-model-v3",
@@ -115,23 +115,25 @@ class AuditRecordTests(unittest.TestCase):
         self.assertEqual(
             [event["event_type"] for event in events],
             [
-                "round_opened", "outbound_input_prepared", "component_call_started",
-                "component_output_rejected", "component_call_failed", "round_closed",
+                "round_opened", "component_call_started", "outbound_input_prepared",
+                "component_input_prepared", "component_output_rejected",
+                "component_call_failed", "round_closed",
             ],
         )
         self.assertEqual(events[1]["input_contract"], "red_input")
-        self.assertIn("red_input", events[1]["output_artifact_refs"])
+        self.assertEqual(events[1]["component"], "red_role")
         self.assertEqual(events[2]["component"], "red_role")
         self.assertEqual(events[2]["input_payload"]["task_id"], request["task_id"])
-        self.assertIn("round_request", events[2]["input_artifact_refs"])
-        self.assertIn("red_input", events[2]["input_artifact_refs"])
-        self.assertEqual(events[2]["based_on_transition_sequence"], 1)
-        self.assertEqual(events[3]["validation"]["status"], "rejected")
-        self.assertEqual(events[3]["raw_output"], "original model response")
-        self.assertEqual(events[3]["model_id"], "test-model-v3")
-        self.assertEqual(events[3]["transition_sequence"], 2)
-        self.assertEqual(events[4]["output_contract_versions"]["red_proposal"], "0.1.0")
-        self.assertEqual(events[5]["transition_sequence"], 2)
+        self.assertIn("red_input", events[2]["output_artifact_refs"])
+        self.assertIn("round_request", events[3]["input_artifact_refs"])
+        self.assertIn("red_input", events[3]["input_artifact_refs"])
+        self.assertEqual(events[3]["based_on_transition_sequence"], 1)
+        self.assertEqual(events[4]["validation"]["status"], "rejected")
+        self.assertEqual(events[4]["raw_output"], "original model response")
+        self.assertEqual(events[4]["model_id"], "test-model-v3")
+        self.assertEqual(events[4]["transition_sequence"], 2)
+        self.assertEqual(events[5]["output_contract_versions"]["red_proposal"], "0.1.0")
+        self.assertEqual(events[6]["transition_sequence"], 2)
 
     def test_workflow_audits_the_saved_error_response_reference(self):
         root = Path(__file__).resolve().parents[2]
@@ -146,7 +148,7 @@ class AuditRecordTests(unittest.TestCase):
         outputs = OrchestratorOutputAdapter(manager, artifacts, validator)
         audit_store = InMemoryAuditRecordStore()
 
-        def fail_red(_payload):
+        def fail_red(_payload, *, execution_context):
             raise WorkflowServiceError("role unavailable", category="dependency")
 
         services = SimpleNamespace(red=SimpleNamespace(run=fail_red))

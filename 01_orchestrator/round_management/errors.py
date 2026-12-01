@@ -184,7 +184,9 @@ class RetryExhaustedError(RoundManagementError):
 
 class RoundTimedOutError(RoundManagementError):
     error_category = "timeout"
-    retryable = True
+    # A timed-out round is already terminal. Retrying its service operation
+    # could duplicate work whose completion status is unknown.
+    retryable = False
 
 
 class ConcurrencyError(RoundManagementError):

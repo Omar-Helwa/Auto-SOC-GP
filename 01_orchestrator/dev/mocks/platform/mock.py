@@ -6,7 +6,7 @@ import hashlib
 import json
 from typing import Any, Mapping
 
-from workflow import BlueInputContext, WorkflowStepOutput
+from workflow import BlueInputContext, WorkflowExecutionContext, WorkflowStepOutput
 
 from ..common import clone, load_shared_example
 
@@ -17,8 +17,10 @@ class MockPlatform:
         self.candidate_execution_calls = 0
 
     def collect_telemetry(
-        self, round_request: Mapping[str, Any], red_proposal: Mapping[str, Any]
+        self, round_request: Mapping[str, Any], red_proposal: Mapping[str, Any],
+        *, execution_context: WorkflowExecutionContext,
     ) -> WorkflowStepOutput:
+        execution_context.raise_if_cancelled()
         task_id = round_request["task_id"]
         return WorkflowStepOutput(
             raw_output_ref=f"mock://telemetry/{task_id}",
@@ -27,8 +29,10 @@ class MockPlatform:
         )
 
     def verify_evidence(
-        self, round_request: Mapping[str, Any], red_proposal: Mapping[str, Any], telemetry_ref: str
+        self, round_request: Mapping[str, Any], red_proposal: Mapping[str, Any], telemetry_ref: str,
+        *, execution_context: WorkflowExecutionContext,
     ) -> WorkflowStepOutput:
+        execution_context.raise_if_cancelled()
         self.verify_calls += 1
         task_id = round_request["task_id"]
         if not telemetry_ref.startswith("mock://telemetry/"):
@@ -101,8 +105,10 @@ class MockPlatform:
         )
 
     def build_blue_context(
-        self, round_request: Mapping[str, Any], artifacts: Mapping[str, Mapping[str, Any]]
+        self, round_request: Mapping[str, Any], artifacts: Mapping[str, Mapping[str, Any]],
+        *, execution_context: WorkflowExecutionContext,
     ) -> BlueInputContext:
+        execution_context.raise_if_cancelled()
         task_id = round_request["task_id"]
         detection = round_request["detection"]
         labels = artifacts["reviewed_label_set"]["labels"]
@@ -151,7 +157,9 @@ class MockPlatform:
         round_request: Mapping[str, Any],
         blue_proposal: Mapping[str, Any],
         baseline_match_set: Mapping[str, Any] | None,
+        *, execution_context: WorkflowExecutionContext,
     ) -> WorkflowStepOutput:
+        execution_context.raise_if_cancelled()
         self.candidate_execution_calls += 1
         task_id = round_request["task_id"]
         candidate_rule = clone(load_shared_example("candidate_rule", "valid_candidate_rule.json"))

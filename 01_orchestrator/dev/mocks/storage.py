@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
-from interfaces.artifacts import ArtifactPersistenceError
+from orchestrator_interfaces.artifacts import ArtifactPersistenceError
 
 
 class FailOnceArtifactStore:
@@ -32,3 +32,6 @@ class FailOnceArtifactStore:
 
     def find_by_task(self, contract: str, task_id: str) -> list[tuple[str, dict]]:
         return self.store.find_by_task(contract, task_id)
+
+    def delete(self, contract: str, reference: str) -> None:
+        self.store.delete(contract, reference)

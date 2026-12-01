@@ -1,4 +1,8 @@
-"""The 99_integration adapter: Blue as a controller Service, and a full round with a fake repository."""
+"""Test the 99_integration Blue adapter.
+
+The assembled Red + Blue + Platform + Judge round is tested in
+99_integration/contract_tests/test_platform_service.py.
+"""
 
 from __future__ import annotations
 
@@ -8,11 +12,10 @@ from pathlib import Path
 
 import pytest
 
-pytest.importorskip("pymongo")  # shared_services.controller imports the datastore module
-
 from autosoc_blue.schemas import validation  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
+CONTRACTS = REPO_ROOT / "00_shared_contracts"
 
 
 def load_adapter(name):
@@ -32,19 +35,6 @@ def load_adapter(name):
 @pytest.fixture
 def adapter():
     return load_adapter("blue_service")
-
-
-class FakeRepo:
-    """Just enough of MongoRepository for RoundController; validates blue_proposal like the real one."""
-
-    def __init__(self):
-        self.saved = []
-
-    def save(self, contract, document, **_):
-        if contract == "blue_proposal":
-            assert validation.validate_blue_proposal(document).ok
-        self.saved.append((contract, document))
-        return str(len(self.saved))
 
 
 def test_service_returns_a_blue_proposal(adapter, fixture_input):
@@ -72,21 +62,17 @@ def test_blue_input_from_context_is_a_valid_blue_input(adapter):
     assert blue_input["task_id"] == "round-x" and blue_input["detection"]["rule_version"] == "9.9.9"
 
 
-def test_full_round_with_real_blue_and_fake_repository(adapter):
-    from shared_services.controller.round_controller import RoundController
-    from shared_services.controller.services import ServiceRegistry, static_service
+def test_blue_input_from_context_maps_round_spl_to_supported_blue_format(adapter):
+    round_request = json.loads(
+        (CONTRACTS / "round_request" / "examples" / "valid_round_request.json")
+        .read_text(encoding="utf-8")
+    )
+    round_request["task_id"] = "round-spl"
 
-    registry = ServiceRegistry()
-    registry.register("red", static_service("red_proposal", {"task_id": "t-1"}))
-    registry.register("platform_execute", static_service("telemetry_evidence", {"task_id": "t-1"}))
-    registry.register("blue", adapter.build_blue_service())
-    registry.register("platform_compile", static_service("candidate_rule", {"task_id": "t-1"}))
-    registry.register("judge", static_service("judge_result", {"task_id": "t-1"}))
-    repo = FakeRepo()
-    request = {"task_id": "t-1", "detection": {"detection_id": "win-encoded-powershell",
-                                               "rule_version": "3.2.0", "logic_summary": "x"}}
-    outcome = RoundController(repo, registry, steps=adapter.blue_round_steps()).run_round(request)
-    assert outcome.outcome == "completed" and outcome.stored["blue"] == "blue_proposal"
-    stored = [doc for contract, doc in repo.saved if contract == "blue_proposal"]
-    assert len(stored) == 1 and stored[0]["task_id"] == "t-1"
-    json.dumps(stored[0])  # plain JSON, storable
+    blue_input = adapter.blue_input_from_context(
+        {"task_id": "round-spl", "round_request": round_request}
+    )
+
+    assert validation.validate_blue_input(blue_input).ok
+    assert blue_input["detection"]["rule_format"] == "spl"
+    assert blue_input["detection"]["rule_text"] == round_request["detection"]["rule_text"]

@@ -1,83 +1,78 @@
 # Orchestrator workflow
 
-`RoundWorkflow` coordinates an Architecture 1 round. It uses the public
-interface adapters for validation and persistence and leaves round state,
-attempt limits, and terminal outcomes to `RoundManager`.
+`RoundWorkflow` runs one Architecture 1 round through the public interface
+adapters. It owns sequencing and retry behavior while `RoundManager` owns
+persisted state and terminal outcomes. `shared_services.controller.RoundController`
+is the Mongo-backed application facade over this workflow.
 
 ## Composition
 
-The application injects implementations of the protocols in `services.py`:
-`red.run`, `blue.run`, `judge.run`, and the four Platform methods. This folder
-contains the protocols and mock implementations under `dev/mocks`; it does
-not contain production clients or a production service composition.
+The application injects the protocols in `services.py`: `red.run`,
+`blue.run`, `judge.run`, and the Platform operations. The workflow package
+contains protocols and development mocks, not production component clients.
+The application composition belongs in `99_integration/`.
 
-For durable production storage, use `create_mongo_workflow(repository,
-services)`. It initializes repository collections and round indexes, then
-shares the repository across round, contract-artifact, and audit storage. Use
+For durable storage use `create_mongo_workflow(repository, services)`. It
+shares a repository across round, contract-artifact, and audit stores. Use
 `create_workflow(..., allow_non_mongo_stores=True)` for tests and development.
-If the lower-level factory receives Mongo stores, also pass a Mongo audit
-writer; without one, audit storage defaults to memory. Prefer
-`create_mongo_workflow` for production.
+If the lower-level factory receives Mongo stores, also supply a Mongo audit
+writer; otherwise audit storage defaults to memory.
 
-```python
-from workflow import create_mongo_workflow
-
-workflow = create_mongo_workflow(repository, services)
-result = workflow.run_round(round_request)
-```
-
-Red, Blue, and Judge return their contract payloads. They may return a mapping
-directly or a `WorkflowStepOutput` containing `messages`, the original
-`raw_output`, and `model_id`. The Platform returns a `WorkflowStepOutput` for
-telemetry collection, evidence verification, and candidate execution. See
-`services.py` and `models.py` for the method and value shapes.
+Red, Blue, and Judge return contract payloads directly or a
+`WorkflowStepOutput` with messages, raw response, and model metadata. Platform
+returns a `WorkflowStepOutput` for telemetry collection, evidence
+verification, and candidate execution.
 
 ## Running and resuming rounds
 
-`run_round(round_request)` validates and opens the round, then runs each step
-in order. `run_open_round(round_id)` continues a saved nonterminal round when
+`run_round(round_request)` validates and opens a round, then runs each step in
+order. `run_open_round(round_id)` continues a saved nonterminal round when
 there is no active attempt. Retryable failures are persisted through the
 `error_response` contract and retried within the frozen attempt limit. A
-nonretryable failure closes the round. A process crash can leave an attempt
-marked `running`; stale-attempt recovery is not implemented yet.
+nonretryable failure closes the round. If a process restarts while an attempt
+is still `running`, the workflow refuses to dispatch a duplicate call; after
+the step deadline it closes the round as timed out with completion unknown.
 
-Step timeouts are checked when results or transitions are accepted. Service
-calls are synchronous and are not cancelled when the timeout expires, so this
-is not a hard limit on how long a blocked call can occupy the workflow.
+Each service call runs in a bounded worker and receives a
+`WorkflowExecutionContext` (deadline, cancellation signal, and idempotency key
+`autosoc:<round_id>:<state>`). At the step deadline the workflow closes the
+round as a nonretryable timeout and discards any late result before validation
+or persistence. Python cannot stop a call that ignores cancellation, so
+services must check `execution_context.raise_if_cancelled()` before side
+effects. At most eight calls run per `RoundWorkflow` (`max_in_flight_calls`).
+Each attempt's time, including the time an operator takes to approve a Splunk
+search, counts against `limits.step_timeout_seconds` (default 300).
 
 ## Audit and artifacts
 
-The workflow records `round_opened`, component start/completion/failure, and
-`round_closed` events. Events link to input/output artifact references,
-attempts, state transitions, validation results, execution references,
-component output, errors, and Judge decisions. Contract payloads remain in
-the contract artifact store. Exact-payload retries reuse existing artifact
-references; the round record only treats artifacts attached to its transition
-history as accepted. A failed multi-artifact write can still leave unreferenced
-documents; cleanup or transaction handling is not implemented.
+The workflow records round-opened, component start/completion/failure, and
+round-closed events. Events link to input/output artifact references, attempts,
+state transitions, validation results, execution references, component output,
+errors, and Judge decisions. Exact-payload retries reuse artifacts, while the
+round record only treats artifacts attached to its transition history as
+accepted. Artifacts inserted before a known bundle-save or transition failure
+are deleted; an ambiguous network failure can still leave an unreferenced
+document.
 
-Mongo audit writes use the shared repository's `audit_record` mapping. The
-repository currently warns that no audit-record schema is published and
-stores these documents without repository-level schema validation. The
-Orchestrator checks strict JSON values and required event identifiers.
+Mongo audit writes use the shared repository's `audit_record` mapping and are
+validated against `00_shared_contracts/audit_records`. On a transaction-capable
+Mongo (replica set or sharded cluster, including Atlas), the component-success
+transition and its `component_call_completed` event commit together.
+Standalone Mongo and `mongomock` write them separately.
 
-## Integration gaps
+## Integration requirements
 
-The temporary Orchestrator Judge input contains the shared match sets, reviewed
-labels, and frozen criteria. The deterministic Judge currently expects a
-different shape: `evaluation_set`, `baseline`, `candidate`, `reviewed_labels`,
-and `provenance`, plus a complete event inventory and other Judge-specific
-fields. The shared contracts define `judge_result`, but do not define this
-input. A real Judge call requires an agreed input contract and mapping; the
-mock Judge does not test that integration.
+The workflow assembles the shared `judge_input` contract from the frozen
+baseline/candidate match sets, reviewed labels, criteria, and pinned versions.
+The deterministic Judge validates that bundle and returns the shared
+`judge_result`.
 
-Blue requires Sigma, while `round_request.detection` supplies Splunk SPL. The
-workflow requires a trusted, identity- and version-matched Sigma
-representation; it does not convert or relabel SPL. Blue edit constraints are
-supplied by the caller and are not frozen or versioned in the request.
+Blue accepts the explicit `sigma` and `spl` formats. The Platform's trusted
+rule-view adapter must supply a supported format and a detection
+identity/version matching the frozen request. The Orchestrator does not
+implicitly convert or relabel rule text.
 
-The Platform service must be implemented by the application composition and
-provide approved-search authorization. The current end-to-end and Mongo
-reload tests use mocks; they do not verify real Blue or Judge compatibility.
-See [`../interfaces/outputs/README.md`](../interfaces/outputs/README.md) for
-input details.
+The production Platform service must enforce approved-operation
+authorization. `99_integration/adapters/platform_service.py` implements this
+protocol over approval-bound Splunk searches. See
+`99_integration/assembled_runs/README.md`.
