@@ -214,14 +214,17 @@ class FeedbackContext:
 def build_feedback_context(
     rounds: Iterable[RoundFeedback], *, max_rounds: int = DEFAULT_MAX_ROUNDS, notes: Sequence[str] = ()
 ) -> FeedbackContext:
-    """Keep the newest ``max_rounds`` distinct rounds and index the edits to avoid."""
+    """Keep the newest ``max_rounds`` distinct rounds for the prompt.
+
+    The index of edits to avoid covers EVERY round given (cheap, and a failed edit stays
+    failed); only the prompt text is limited to the newest rounds."""
     unique: dict[str, RoundFeedback] = {}
     for r in rounds:
         unique[r.task_id] = r
     ordered = sorted(unique.values(), key=lambda r: (r.recorded_at, r.task_id))
     kept = tuple(ordered[-max_rounds:]) if max_rounds > 0 else ()
     blocked: dict[tuple, tuple[str, str]] = {}
-    for r in kept:
+    for r in ordered:  # the edit index covers every round, not just the ones shown in the prompt
         reason = r.blocked_reason
         if reason is None:
             continue

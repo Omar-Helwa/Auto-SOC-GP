@@ -131,6 +131,31 @@ class DeterministicProposer:
 
     # ------------------------------------------------------------------ #
     def _exclusion_for(self, ctx: BlueContext, fp: ObservedCase) -> list[FieldCondition] | None:
+        """The smallest safe exclusion for ``fp`` that the judge has not already rejected.
+
+        Without feedback this is just the first choice. When the first choice repeats an edit
+        that lost attacks or left false positives, conditions are banned one at a time (smallest
+        bans first, fixed order) until another safe exclusion is found.
+        """
+        if not ctx.feedback.blocked:
+            return self._best_exclusion(ctx, fp, frozenset())
+        seen: set[frozenset] = set()
+        queue: list[frozenset] = [frozenset()]
+        while queue and len(seen) < 40:
+            banned = queue.pop(0)
+            if banned in seen:
+                continue
+            seen.add(banned)
+            chosen = self._best_exclusion(ctx, fp, banned)
+            if chosen is None:
+                continue
+            if ctx.feedback.blocked_reason(RuleEdit("add_exclusion", chosen, "")) is None:
+                return chosen
+            queue += [banned | {(c.field, tuple(c.values))} for c in chosen]
+        return None
+
+    def _best_exclusion(self, ctx: BlueContext, fp: ObservedCase,
+                        banned: frozenset) -> list[FieldCondition] | None:
         allowed = set(ctx.constraints.allowed_fields)
         attacker = set(ctx.constraints.attacker_controllable_fields)
         musts = [m.observed_fields for m in ctx.must_detect]
@@ -138,7 +163,7 @@ class DeterministicProposer:
         def atoms(fields_ok):
             out = []
             for name, value in sorted(fp.observed_fields.items()):
-                if name in allowed and fields_ok(name) and _usable(value):
+                if name in allowed and fields_ok(name) and _usable(value) and (name, (value,)) not in banned:
                     out.append(FieldCondition(name, "equals", [value]))
             return out
 

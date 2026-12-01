@@ -183,3 +183,14 @@ def test_builders_do_not_mutate_their_inputs():
 def test_describe_edit_is_short_and_readable():
     text = describe_edit(_edit(("User", "equals", ["a"]), op="narrow_selection", target="sel"))
     assert text == "narrow_selection on sel: User equals ['a']"
+
+
+def test_forbidden_edits_cover_every_round_even_those_cut_from_the_prompt():
+    old_edit = _edit(("User", "equals", ["old_user_name"]))
+    rounds = [parse_round_feedback(_record("valid_judge_result_reject.json", f"task-{n}",
+                                           recorded_at=f"2026-12-0{n}T10:00:00Z"),
+                                   _proposal([old_edit if n == 1 else USER_EDIT]))
+              for n in range(1, 5)]
+    ctx = build_feedback_context(rounds, max_rounds=2)
+    assert ctx.task_ids == ["task-3", "task-4"]
+    assert "task-1" in ctx.blocked_reason(old_edit)

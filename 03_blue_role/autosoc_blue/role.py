@@ -29,13 +29,15 @@ class BlueRole:
         self.engine = engine or build_engine()
         self.embed_edited_rule = _env_flag("BLUE_EMBED_EDITED_RULE") if embed_edited_rule is None else embed_edited_rule
         self.last_edited_rule: dict | None = None  # {"format", "text"} of the last proposal, if renderable
-        self.last_trace: dict | None = None  # proposer_used / attempts of the last run
+        self.last_trace: dict | None = None  # attempts, prompt version and feedback rounds of the last run
 
-    def run(self, blue_input: dict) -> dict:
+    def run(self, blue_input: dict, feedback=None) -> dict:
+        """``feedback`` (optional): earlier rounds, a FeedbackContext or a list of
+        ``{"feedback_record", "blue_proposal"}``; the engine's feedback_source is used when omitted."""
         task_id = blue_input.get("task_id") if isinstance(blue_input, dict) else None
         self.last_trace = None
         try:
-            result = self.engine.propose_with_trace(blue_input)
+            result = self.engine.propose_with_trace(blue_input, feedback=feedback)
             self.last_trace = result.trace()
             self.last_edited_rule = None
             fmt = "spl" if blue_input["detection"]["rule_format"] == "spl" else "sigma"

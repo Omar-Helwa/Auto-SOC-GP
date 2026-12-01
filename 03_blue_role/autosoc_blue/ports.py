@@ -55,6 +55,21 @@ class EvidenceSource(Protocol):
 
 
 # --------------------------------------------------------------------------- #
+# Feedback source (optional): what the judge said about earlier rounds
+# --------------------------------------------------------------------------- #
+@runtime_checkable
+class FeedbackSource(Protocol):
+    def previous_rounds(self, detection_id: str, *, exclude_task_id: str | None = None) -> Sequence[Mapping]:
+        """Earlier judged rounds of one detection, as ``{"feedback_record": ..., "blue_proposal": ...}``.
+
+        ``feedback_record`` is the orchestrator's feedback_record contract (it embeds the
+        judge_result); ``blue_proposal`` is that round's Blue proposal and may be missing.
+        Read-only. The core never writes feedback and never depends on how it is stored.
+        """
+        ...
+
+
+# --------------------------------------------------------------------------- #
 # Rule validator: does a rule parse, and does it match an event?
 # --------------------------------------------------------------------------- #
 class RuleUnverifiable(Exception):

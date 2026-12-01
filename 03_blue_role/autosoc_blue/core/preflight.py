@@ -100,6 +100,9 @@ def _edit_issues(n, edit: RuleEdit, allowed_ops, allowed_fields, attacker, ctx: 
         issues.append(Issue("no_conditions", f"{tag}: no conditions"))
     if len(edit.conditions) > MAX_CONDITIONS:
         issues.append(Issue("too_many_conditions", f"{tag}: {len(edit.conditions)} conditions > {MAX_CONDITIONS}"))
+    repeated = ctx.feedback.blocked_reason(edit)
+    if repeated:
+        issues.append(Issue("repeats_failed_edit", f"{tag}: {repeated}; propose a different edit"))
     for cond in edit.conditions:
         if cond.field not in allowed_fields:
             issues.append(Issue("field_not_allowed", f"{tag}: field {cond.field!r} is not in allowed_fields"))
