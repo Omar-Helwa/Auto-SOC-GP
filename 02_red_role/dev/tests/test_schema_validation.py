@@ -10,6 +10,8 @@ Covers:
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from schemas import constants, errors, models, serializer, validation
@@ -77,6 +79,23 @@ def test_proposal_model_roundtrip_is_valid(example):
     # key fields survive the round trip
     assert rebuilt["proposal_id"] == raw["proposal_id"]
     assert len(rebuilt["scenario"]["workflow_steps"]) == len(raw["scenario"]["workflow_steps"])
+
+
+def test_metrics_fields_example_is_valid_and_roundtrips(repo_root):
+    """The optional generation metadata validates and survives the models."""
+    path = repo_root / "00_shared_contracts" / "red_proposal" / "examples" / "valid_red_proposal_metrics.json"
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    assert validation.validate_red_proposal(raw).ok
+    rebuilt = models.RedProposal.from_dict(raw).to_dict()
+    assert validation.validate_red_proposal(rebuilt).ok
+    assert rebuilt["generation"] == raw["generation"]
+
+
+def test_generation_rejects_unknown_keys(repo_root):
+    path = repo_root / "00_shared_contracts" / "red_proposal" / "examples" / "valid_red_proposal_metrics.json"
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw["generation"]["verdict"] = "fired"  # outcomes never belong in a proposal
+    assert not validation.validate_red_proposal(raw).ok
 
 
 def test_input_model_roundtrip_is_valid(example):

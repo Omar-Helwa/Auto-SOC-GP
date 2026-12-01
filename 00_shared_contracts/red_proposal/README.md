@@ -31,6 +31,10 @@ or any pass/reject verdict — those belong to Platform and the Judge.
 | `evidence_references` | array | References to `telemetry_evidence` only. Never raw evidence. |
 | `constraints_ack` | object | `within_allowed_families`, `no_execution`, `no_verdict` — all must be `true`. |
 | `rationale` | string | Short reasoning for the probe. |
+| `generation` | object | Written by Red's code after the model call, never by the model: `model_id` and `run_id` (required), plus `seed`, `temperature`, `attempts`, `latency_ms`, `usage { input_tokens, output_tokens, cached_input_tokens }`, `generated_at`. |
+
+`generation` feeds the red-role metrics (cost per confirmed false positive, run-to-run variance).
+It is optional and additive, so `contract_version` stays `0.1.0`.
 
 ## Allowed values
 
@@ -50,6 +54,7 @@ or any pass/reject verdict — those belong to Platform and the Judge.
 ## Examples
 
 - Valid: [`examples/valid_red_proposal.json`](examples/valid_red_proposal.json)
+- Valid with the optional metric fields: [`examples/valid_red_proposal_metrics.json`](examples/valid_red_proposal_metrics.json)
 - Invalid: [`examples/invalid_red_proposal.json`](examples/invalid_red_proposal.json) (out-of-enum family, 0 steps, forbidden `results` field)
 
 ## Backward-compatibility note

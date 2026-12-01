@@ -106,9 +106,52 @@
       "type": "string",
       "maxLength": 2000,
       "description": "Optional short reasoning for why this variation is a useful false-positive probe."
+    },
+    "generation": {
+      "$ref": "#/$defs/generation",
+      "description": "Optional generation metadata. Written by the Red role's code after the model call, never by the model itself. Used for cost per confirmed false positive and run-to-run variance."
     }
   },
   "$defs": {
+    "generation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["model_id", "run_id"],
+      "properties": {
+        "model_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Exact model name and snapshot/date used for the call, as reported by the model gateway."
+        },
+        "run_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Experiment run this proposal belongs to. Repeated runs of the same round share task_id but differ in run_id."
+        },
+        "seed": {
+          "type": ["integer", "null"],
+          "description": "Sampling seed if the provider supports one, else null."
+        },
+        "temperature": { "type": "number", "minimum": 0 },
+        "attempts": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Model calls used to obtain this proposal, including retries after invalid output."
+        },
+        "latency_ms": { "type": "integer", "minimum": 0, "description": "Wall-clock time of all attempts." },
+        "usage": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Token usage summed over all attempts.",
+          "properties": {
+            "input_tokens": { "type": "integer", "minimum": 0 },
+            "output_tokens": { "type": "integer", "minimum": 0 },
+            "cached_input_tokens": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "generated_at": { "type": "string", "format": "date-time" }
+      }
+    },
     "workflow_step": {
       "type": "object",
       "additionalProperties": false,

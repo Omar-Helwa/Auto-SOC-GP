@@ -92,6 +92,35 @@ def test_zero_baseline_attack_matches_is_inconclusive():
     assert any(failure["code"] == "X-7" for failure in result["decision"]["failures"])
 
 
+def _judge_result_validator():
+    from jsonschema import Draft202012Validator
+
+    schema_path = REPO_ROOT / "00_shared_contracts" / "judge_result" / "judge_result.schema.json"
+    return Draft202012Validator(json.loads(schema_path.read_text(encoding="utf-8")))
+
+
+def test_optional_red_metric_fields_validate_on_evaluated_results():
+    example = REPO_ROOT / "00_shared_contracts" / "judge_result" / "examples"
+    result = json.loads(
+        (example / "valid_judge_result_pass_with_outcomes.json").read_text(encoding="utf-8")
+    )
+    validator = _judge_result_validator()
+
+    assert not list(validator.iter_errors(result))
+    # The judge's current output (without the optional fields) stays valid.
+    assert not list(validator.iter_errors(_load_run_judge()(_case_input())))
+
+
+def test_optional_red_metric_fields_are_rejected_on_inconclusive():
+    example = REPO_ROOT / "00_shared_contracts" / "judge_result" / "examples"
+    result = json.loads(
+        (example / "valid_judge_result_inconclusive.json").read_text(encoding="utf-8")
+    )
+    result["scenario_outcomes"] = []
+
+    assert list(_judge_result_validator().iter_errors(result))
+
+
 def test_controller_adapter_invokes_deterministic_judge():
     adapter_path = REPO_ROOT / "99_integration" / "adapters" / "judge_service.py"
     spec = importlib.util.spec_from_file_location("test_judge_service_adapter", adapter_path)

@@ -85,6 +85,38 @@ class WorkflowStep:
 
 
 @dataclass
+class Generation:
+    """Generation metadata written by Red's code after the model call, never by the model."""
+
+    model_id: str
+    run_id: str
+    seed: int | None = None
+    temperature: float | None = None
+    attempts: int | None = None
+    latency_ms: int | None = None
+    usage: dict | None = None
+    generated_at: str | None = None
+
+    _OPTIONAL = ("seed", "temperature", "attempts", "latency_ms", "usage", "generated_at")
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "Generation":
+        return cls(
+            model_id=d["model_id"],
+            run_id=d["run_id"],
+            **{key: d.get(key) for key in cls._OPTIONAL},
+        )
+
+    def to_dict(self) -> dict:
+        out = {"model_id": self.model_id, "run_id": self.run_id}
+        for key in self._OPTIONAL:
+            value = getattr(self, key)
+            if value is not None:
+                out[key] = value
+        return out
+
+
+@dataclass
 class Scenario:
     family: str
     title: str
@@ -148,6 +180,7 @@ class RedProposal:
     evidence_references: list[EvidenceReference] = field(default_factory=list)
     constraints_ack: ConstraintsAck = field(default_factory=ConstraintsAck)
     rationale: str | None = None
+    generation: Generation | None = None
 
     @classmethod
     def from_dict(cls, d: dict) -> "RedProposal":
@@ -164,6 +197,7 @@ class RedProposal:
             ],
             constraints_ack=ConstraintsAck.from_dict(d.get("constraints_ack", {})),
             rationale=d.get("rationale"),
+            generation=Generation.from_dict(d["generation"]) if "generation" in d else None,
         )
 
     def to_dict(self) -> dict:
@@ -181,6 +215,8 @@ class RedProposal:
             out["evidence_references"] = [e.to_dict() for e in self.evidence_references]
         if self.rationale is not None:
             out["rationale"] = self.rationale
+        if self.generation is not None:
+            out["generation"] = self.generation.to_dict()
         return out
 
 

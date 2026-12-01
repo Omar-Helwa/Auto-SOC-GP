@@ -34,7 +34,17 @@
       "items": { "$ref": "#/$defs/gate" }
     },
     "decision": { "$ref": "#/$defs/decision" },
-    "provenance": { "$ref": "#/$defs/provenance" }
+    "provenance": { "$ref": "#/$defs/provenance" },
+    "scenario_outcomes": {
+      "type": "array",
+      "description": "Optional per-scenario breakdown (PASS/REJECT only). One entry per distinct reviewed_label_set labels[].scenario_id. For lab runs of a red proposal, scenario_id is the red proposal_id, so this attributes baseline and candidate matches to each red proposal.",
+      "items": { "$ref": "#/$defs/scenario_outcome" }
+    },
+    "match_trace": {
+      "type": "array",
+      "description": "Optional per-event clause trace (PASS/REJECT only): which clauses of the rule each matched event satisfied. Filled only when the match sets carry clause data; omitted otherwise.",
+      "items": { "$ref": "#/$defs/match_trace_entry" }
+    }
   },
   "oneOf": [
     {
@@ -55,7 +65,9 @@
             "failures": { "maxItems": 0 }
           }
         },
-        "provenance": true
+        "provenance": true,
+        "scenario_outcomes": true,
+        "match_trace": true
       },
       "required": [
         "evaluation_summary",
@@ -174,6 +186,47 @@
         "f1_change": { "$ref": "#/$defs/delta" }
       }
     },
+    "scenario_outcome": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "scenario_id",
+        "event_ids",
+        "baseline_matches",
+        "candidate_matches",
+        "fired_on_baseline",
+        "fired_on_candidate",
+        "all_benign_reviewed"
+      ],
+      "properties": {
+        "scenario_id": { "type": "string", "minLength": 1, "description": "reviewed_label_set labels[].scenario_id; the red proposal_id for red lab runs." },
+        "event_ids": { "$ref": "#/$defs/event_ids", "description": "Every labelled event produced by this scenario." },
+        "baseline_matches": { "$ref": "#/$defs/event_ids", "description": "Subset of event_ids matched by the baseline rule." },
+        "candidate_matches": { "$ref": "#/$defs/event_ids", "description": "Subset of event_ids matched by the candidate rule." },
+        "fired_on_baseline": { "type": "boolean", "description": "baseline_matches is non-empty." },
+        "fired_on_candidate": { "type": "boolean", "description": "candidate_matches is non-empty." },
+        "all_benign_reviewed": {
+          "type": "boolean",
+          "description": "True only if every event of the scenario is labelled benign with review.status 'reviewed'. A confirmed red false positive is fired_on_baseline AND all_benign_reviewed."
+        }
+      }
+    },
+    "match_trace_entry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["event_id", "rule_role", "matched_predicates"],
+      "properties": {
+        "event_id": { "type": "string", "minLength": 1 },
+        "rule_role": { "type": "string", "enum": ["baseline", "candidate"] },
+        "matched_predicates": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1 },
+          "description": "Clause ids satisfied by this event: the Sigma selection/filter name, or the team-assigned clause id for an SPL rule."
+        }
+      }
+    },
     "gate": {
       "type": "object",
       "additionalProperties": false,
@@ -256,6 +309,7 @@
         "baseline_execution_id": { "type": "string", "minLength": 1 },
         "candidate_execution_id": { "type": "string", "minLength": 1 },
         "candidate_ref": { "type": "string", "minLength": 1, "description": "candidate_id of the candidate_rule that was judged." },
+        "run_id": { "type": "string", "minLength": 1, "description": "Optional experiment run id, copied from the round so repeated runs of one task can be told apart." },
         "label_set_id": { "type": "string", "minLength": 1 },
         "label_set_version": { "type": "string", "minLength": 1 },
         "criteria": {

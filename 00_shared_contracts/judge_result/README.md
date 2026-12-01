@@ -41,9 +41,21 @@ All match lists are sorted `event_id` values in the same identity space as `matc
 `reviewed_label_set`: `retained`, `removed`, `added`, `lost_attack`, `removed_benign`,
 `new_attack`, `new_benign`. Metric deltas are candidate minus baseline.
 
+## Optional red-metric fields (PASS / REJECT only)
+
+These are optional and additive, so `contract_version` stays `0.1.0`. `INCONCLUSIVE` results must not
+carry them.
+
+| Field | Notes |
+|---|---|
+| `scenario_outcomes[]` | One entry per distinct `reviewed_label_set` `labels[].scenario_id` (the red `proposal_id` for red lab runs): `scenario_id`, `event_ids`, `baseline_matches`, `candidate_matches`, `fired_on_baseline`, `fired_on_candidate`, `all_benign_reviewed`. A confirmed red false positive is `fired_on_baseline` and `all_benign_reviewed`; it is still firing after blue's edit if `fired_on_candidate` is also true. |
+| `match_trace[]` | `event_id`, `rule_role` (`baseline` or `candidate`), `matched_predicates` (clause ids). Filled only when the match sets carry clause data; `match_set` has no such field yet, so it is omitted for now. |
+| `provenance.run_id` | Experiment run id, so repeated runs of one task can be told apart. |
+
 ## Examples
 
 - Valid PASS: [`examples/valid_judge_result_pass.json`](examples/valid_judge_result_pass.json)
+- Valid PASS with the optional red-metric fields: [`examples/valid_judge_result_pass_with_outcomes.json`](examples/valid_judge_result_pass_with_outcomes.json)
 - Valid REJECT: [`examples/valid_judge_result_reject.json`](examples/valid_judge_result_reject.json)
 - Valid INCONCLUSIVE: [`examples/valid_judge_result_inconclusive.json`](examples/valid_judge_result_inconclusive.json)
 - Invalid: [`examples/invalid_judge_result.json`](examples/invalid_judge_result.json) (status `PASS` with a failed gate, `provenance` missing)
