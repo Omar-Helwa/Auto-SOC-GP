@@ -87,15 +87,25 @@ Retryable failures are retried up to the frozen per-step limit.
 
 - Platform production composition must provide approved-operation
   authorization and real Splunk execution.
-- Synchronous service calls are not forcibly cancelled when their timeout
-  expires.
-- A process crash can leave an attempt marked `running`; stale-attempt recovery
-  is not implemented.
-- Failed multi-document writes can leave unreferenced Mongo documents; no
-  transaction or cleanup strategy is implemented.
-- Mongo currently stores Orchestrator `audit_record` documents without
-  repository-level schema validation because no shared audit schema is
-  published.
+- Service calls receive a deadline and cancellation signal
+  (`WorkflowExecutionContext`); late results are discarded and a timed-out
+  round closes as nonretryable. Python cannot stop a call that ignores the
+  signal, so services must enforce it (the assembled Platform adapter will
+  not start or run a Splunk search after the deadline).
+- After a process restart, a step whose attempt is still `running` is not
+  dispatched again; once its deadline passes the round closes as timed out
+  with completion unknown.
+- Artifacts written before a known bundle-save or transition failure are
+  deleted before retry. An ambiguous network failure can still leave an
+  unreferenced document.
+- Audit events are validated against the shared
+  `00_shared_contracts/audit_records` contract. On a replica-set Mongo such as
+  Atlas, a successful transition and its `component_call_completed` event
+  commit in one transaction; standalone Mongo and `mongomock` write them
+  separately.
+- Every `PASS`/`REJECT` Judge result is checked against the stored match sets,
+  candidate rule, labels, and frozen criteria; a result with a null `task_id`
+  is rejected.
 - The assembled runner uses the real Platform adapter
   (`99_integration/adapters/platform_service.py`). Its tests use a local
   Splunk stub; a live round needs a human-reviewed evaluation set.

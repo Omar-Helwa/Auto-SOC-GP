@@ -122,6 +122,50 @@ class PlatformSearchSettings:
             raise ValueError("max_events must be positive")
 
 
+class DeadlineGuardedAuthorizer:
+    """Refuse a Splunk search once the Orchestrator step deadline has passed.
+
+    The approval prompt can outlive the step: the Orchestrator closes a
+    timed-out step and stops waiting, but the prompt stays open. Without this
+    check, an approval typed after the deadline would still run the search.
+    The deadline is checked before prompting and again after approval, which
+    is immediately before the client sends the search.
+    """
+
+    def __init__(self, inner: Any) -> None:
+        if not callable(getattr(inner, "is_approved", None)):
+            raise ValueError("an operation authorizer is required")
+        self._inner = inner
+        self._context: Any = None
+        self.last_refusal: str | None = None
+
+    @contextlib.contextmanager
+    def bound(self, execution_context: Any) -> Iterator[None]:
+        previous, self._context = self._context, execution_context
+        try:
+            yield
+        finally:
+            self._context = previous
+
+    def expired(self) -> bool:
+        context = self._context
+        return context is not None and (context.cancelled or context.remaining_seconds <= 0)
+
+    def is_approved(self, request: ApprovedSearchRequest) -> bool:
+        self.last_refusal = None
+        if self.expired():
+            self.last_refusal = "the Orchestrator step deadline passed before approval"
+            return False
+        approved = self._inner.is_approved(request)
+        if not approved:
+            self.last_refusal = getattr(self._inner, "last_refusal", None)
+            return False
+        if self.expired():
+            self.last_refusal = "approval arrived after the Orchestrator step deadline"
+            return False
+        return True
+
+
 class SplunkPlatformService:
     """Workflow Platform operations backed by approval-gated Splunk searches."""
 
@@ -133,9 +177,11 @@ class SplunkPlatformService:
         settings: PlatformSearchSettings,
         edit_constraints: Mapping[str, Any],
         prepared_root: str | Path = DEFAULT_PREPARED_ROOT,
+        deadline_guard: DeadlineGuardedAuthorizer | None = None,
     ) -> None:
         self._executor = executor
         self._store = evidence_store
+        self._deadline_guard = deadline_guard
         self._settings = settings
         self._prepared_root = Path(prepared_root)
         self._edit_constraints = _validated_edit_constraints(edit_constraints)
@@ -162,7 +208,8 @@ class SplunkPlatformService:
     # ---------------------------------------------------------- workflow protocol
 
     def collect_telemetry(
-        self, round_request: Mapping[str, Any], red_proposal: Mapping[str, Any]
+        self, round_request: Mapping[str, Any], red_proposal: Mapping[str, Any],
+        *, execution_context: Any = None,
     ) -> Any:
         with _platform_errors("telemetry collection"):
             dataset = require_frozen_dataset(round_request.get("dataset"))
@@ -173,7 +220,9 @@ class SplunkPlatformService:
                 round_request, "telemetry", red_proposal["proposal_id"],
                 self._telemetry_spl(dataset),
             )
-            execution = self._executor.run_red_proposal(red_proposal, request)
+            execution = self._search(
+                execution_context, self._executor.run_red_proposal, red_proposal, request
+            )
             evidence = execution.telemetry_evidence
             self._verify_telemetry(evidence, request, labels, round_request, red_proposal)
             return WorkflowStepOutput(
@@ -190,6 +239,8 @@ class SplunkPlatformService:
         round_request: Mapping[str, Any],
         red_proposal: Mapping[str, Any],
         telemetry_ref: str,
+        *,
+        execution_context: Any = None,
     ) -> Any:
         with _platform_errors("evidence verification"):
             dataset = require_frozen_dataset(round_request.get("dataset"))
@@ -211,7 +262,9 @@ class SplunkPlatformService:
                 render_base_rule(base_rule),
             )
             baseline = dict(
-                self._executor.run_baseline_rule(
+                self._search(
+                    execution_context,
+                    self._executor.run_baseline_rule,
                     base_rule,
                     proposal_id=red_proposal["proposal_id"],
                     approved_search=baseline_request,
@@ -246,9 +299,11 @@ class SplunkPlatformService:
             )
 
     def build_blue_context(
-        self, round_request: Mapping[str, Any], artifacts: Mapping[str, Mapping[str, Any]]
+        self, round_request: Mapping[str, Any], artifacts: Mapping[str, Mapping[str, Any]],
+        *, execution_context: Any = None,
     ) -> Any:
         with _platform_errors("Blue context construction"):
+            _check_deadline(execution_context)
             missing = [
                 name for name in ("telemetry_evidence", "reviewed_label_set", "baseline_match_set")
                 if name not in artifacts
@@ -301,6 +356,8 @@ class SplunkPlatformService:
         round_request: Mapping[str, Any],
         blue_proposal: Mapping[str, Any],
         baseline_match_set: Mapping[str, Any] | None,
+        *,
+        execution_context: Any = None,
     ) -> Any:
         with _platform_errors("candidate execution"):
             if baseline_match_set is None:
@@ -347,7 +404,9 @@ class SplunkPlatformService:
             request = self._approved_request(
                 round_request, "candidate", blue_proposal["proposal_id"], spl
             )
-            execution = self._executor.run_blue_proposal(
+            execution = self._search(
+                execution_context,
+                self._executor.run_blue_proposal,
                 blue_proposal,
                 base_rule,
                 candidate_rule_version=candidate_version,
@@ -391,6 +450,24 @@ class SplunkPlatformService:
             )
 
     # ------------------------------------------------------------------ helpers
+
+    def _search(self, execution_context: Any, operation: Any, *args: Any, **kwargs: Any) -> Any:
+        """Run one approval-gated search within the Orchestrator step deadline."""
+        _check_deadline(execution_context)
+        guard = self._deadline_guard
+        scope = guard.bound(execution_context) if guard is not None else contextlib.nullcontext()
+        with scope:
+            try:
+                return operation(*args, **kwargs)
+            except SplunkApprovalError:
+                # Checked while the deadline is still bound to the guard.
+                if guard is not None and guard.expired():
+                    raise ServiceAdapterError(
+                        "Splunk search was not run: the Orchestrator step deadline passed "
+                        "before or during approval",
+                        category="timeout",
+                    ) from None
+                raise
 
     def _ready_labels(self, dataset: Mapping[str, Any]) -> dict[str, Any]:
         labels = load_prepared_label_set(self._prepared_root, dataset["evaluation_set_id"])
@@ -649,7 +726,9 @@ def build_splunk_platform_service(
         )
     if connection.ca_cert and not os.path.isfile(connection.ca_cert):
         raise ValueError("AUTOSOC_SPLUNK_CA_CERT does not name a readable file")
-    authorizer = ManualCLIApprovalAuthorizer(runtime.index, require_binding=True)
+    authorizer = DeadlineGuardedAuthorizer(
+        ManualCLIApprovalAuthorizer(runtime.index, require_binding=True)
+    )
     store = EvidenceStore(evidence_dir)
     return SplunkPlatformService(
         ProposalExecutionService(
@@ -668,10 +747,17 @@ def build_splunk_platform_service(
         ),
         edit_constraints=edit_constraints,
         prepared_root=prepared_root,
+        deadline_guard=authorizer,
     )
 
 
 # ------------------------------------------------------------------ module helpers
+
+
+def _check_deadline(execution_context: Any) -> None:
+    """Stop before new work once the Orchestrator cancelled or timed out the step."""
+    if execution_context is not None:
+        execution_context.raise_if_cancelled()
 
 
 @contextlib.contextmanager

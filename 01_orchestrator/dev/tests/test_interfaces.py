@@ -51,7 +51,7 @@ class InputAdapterTests(unittest.TestCase):
         self.assertEqual(first.round_id, second.round_id)
         self.assertEqual(len(artifacts.find_by_task("round_request", req["task_id"])), 1)
 
-    def test_partial_artifact_write_retry_reuses_the_successful_first_write(self):
+    def test_partial_artifact_write_is_rolled_back_before_retry(self):
         class FailOnceStore(InMemoryArtifactStore):
             def __init__(self):
                 super().__init__()
@@ -81,6 +81,7 @@ class InputAdapterTests(unittest.TestCase):
 
         with self.assertRaisesRegex(ArtifactPersistenceError, "simulated storage interruption"):
             inputs.accept_step_result(round_id, RoundState.EVIDENCE_VERIFIED, messages)
+        self.assertEqual(artifacts.find_by_task("telemetry_evidence", round_id), [])
         accepted = inputs.accept_step_result(round_id, RoundState.EVIDENCE_VERIFIED, messages)
 
         self.assertEqual(accepted.state, RoundState.EVIDENCE_VERIFIED)
@@ -158,6 +159,15 @@ class OutputAdapterTests(unittest.TestCase):
 
         self.assertEqual(blue_input["detection"]["rule_format"], "spl")
         self.assertEqual(blue_input["detection"]["rule_text"], req["detection"]["rule_text"])
+
+        # Without an explicit representation, splunk_spl maps to Blue's spl format.
+        default_input = outputs.build_blue_input(
+            round_id,
+            evidence_view,
+            {"allowed_operations": ["add_exclusion"], "allowed_fields": ["User"], "max_edits": 1},
+        )
+        self.assertEqual(default_input["detection"]["rule_format"], "spl")
+        self.assertEqual(default_input["detection"]["rule_text"], req["detection"]["rule_text"])
 
 
 class CrossContractTests(unittest.TestCase):

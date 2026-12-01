@@ -53,7 +53,11 @@ class WorkflowComponentAdapter:
         self._service = service
         self._expected_contract = expected_contract
 
-    def run(self, payload: Mapping[str, Any]) -> Mapping[str, Any]:
+    def run(self, payload: Mapping[str, Any], *, execution_context: Any = None) -> Mapping[str, Any]:
+        # Components behind this adapter are synchronous and cannot be
+        # interrupted; refuse to start one once the step deadline has passed.
+        if execution_context is not None:
+            execution_context.raise_if_cancelled()
         result = self._service.handle(dict(payload))
         if not isinstance(result, ServiceResult):
             raise ServiceAdapterError("Component adapter did not return ServiceResult")

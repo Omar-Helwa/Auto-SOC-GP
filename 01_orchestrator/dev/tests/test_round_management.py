@@ -524,7 +524,7 @@ class RetryTimeoutTests(unittest.TestCase):
         rec = mgr.get_round(rid)
         self.assertEqual(rec.state, RoundState.FAILED)
         self.assertEqual(rec.error["category"], "timeout")
-        self.assertTrue(rec.error["retryable"])
+        self.assertFalse(rec.error["retryable"])
 
     def test_timeout_clock_resets_on_advance(self):
         clock = FakeClock()

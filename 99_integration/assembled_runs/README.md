@@ -55,6 +55,11 @@ authorizer refuses the request without prompting. Before using a result,
 the adapter checks that the evidence record carries the expected approval
 and operation IDs. A retry after a timeout or outage needs a new approval.
 
+Each approval counts against the Orchestrator step deadline
+(`limits.step_timeout_seconds`, 300 seconds by default). The adapter checks the
+deadline before prompting and again after approval, so an approval typed after
+the step timed out runs no search; the round closes as a `timeout`.
+
 ### Evidence checks (fail closed)
 
 The adapter raises a classified `ServiceAdapterError`, which the

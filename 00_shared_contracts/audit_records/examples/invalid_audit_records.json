@@ -1,0 +1,15 @@
+{
+  "audit_record_version": "0.1.0",
+  "audit_id": "not-a-uuid",
+  "task_id": "task-001",
+  "round_id": "task-001",
+  "event_type": "component_called",
+  "occurred_at": "not-a-timestamp",
+  "versions": {},
+  "output_contract_versions": {},
+  "input_artifact_refs": {},
+  "output_contracts": [],
+  "output_artifact_refs": {},
+  "execution_refs": [],
+  "unexpected_field": true
+}

@@ -19,7 +19,7 @@ import threading
 import uuid
 import json
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Mapping, Optional, Union
 
 from .contracts import (
@@ -83,8 +83,16 @@ class RoundManager:
         self._lock = threading.RLock()
 
     # -- helpers
-    def _now(self, not_before: Optional[str] = None) -> str:
-        now = self._clock().astimezone(timezone.utc)
+    def _observed_time(self, observed_at: Optional[Union[datetime, str]] = None) -> datetime:
+        if observed_at is None:
+            return self._clock().astimezone(timezone.utc)
+        value = datetime.fromisoformat(observed_at) if isinstance(observed_at, str) else observed_at
+        if not isinstance(value, datetime) or value.tzinfo is None:
+            raise InvalidArgumentError("observed_at must be a timezone-aware datetime")
+        return value.astimezone(timezone.utc)
+
+    def _now(self, not_before: Optional[str] = None, *, at: Optional[datetime] = None) -> str:
+        now = (at or self._clock()).astimezone(timezone.utc)
         if not_before is not None:
             previous = datetime.fromisoformat(not_before)
             if now < previous:
@@ -149,9 +157,11 @@ class RoundManager:
         *,
         detail: str = "",
         artifacts: Optional[Mapping[str, str]] = None,
+        at: Optional[datetime] = None,
+        attempt_error_category: str = "internal",
     ) -> None:
         artifacts = dict(artifacts or {})
-        now = self._now(record.transitions[-1].at if record.transitions else None)
+        now = self._now(record.transitions[-1].at if record.transitions else None, at=at)
         for index, attempt in enumerate(record.attempt_log):
             if attempt.outcome != "running":
                 continue
@@ -163,7 +173,7 @@ class RoundManager:
                     finished_at=now,
                     outcome="failed",
                     error=detail or "round closed before attempt completed",
-                    error_category="internal",
+                    error_category=attempt_error_category,
                 )
         record.transitions.append(
             Transition(
@@ -260,6 +270,7 @@ class RoundManager:
         *,
         detail: str = "",
         artifacts: Optional[Mapping[str, str]] = None,
+        observed_at: Optional[Union[datetime, str]] = None,
     ) -> RoundRecord:
         """Move one step forward along the fixed Architecture 1 path.
 
@@ -275,7 +286,7 @@ class RoundManager:
                 f"Use fail(), mark_inconclusive() or complete() to move to {to_state.value}"
             )
         with self._lock:
-            if self.enforce_timeout(round_id):
+            if self.enforce_timeout(round_id, observed_at=observed_at):
                 raise RoundTimedOutError(f"Round {round_id} timed out; the late result was not accepted")
             record = self._load_open(round_id)
             self._check_allowed(record, to_state)
@@ -285,7 +296,13 @@ class RoundManager:
                 raise InvalidTransitionError(
                     f"The latest {to_state.value} attempt has not succeeded"
                 )
-            self._append(record, to_state, detail=detail, artifacts=given)
+            self._append(
+                record,
+                to_state,
+                detail=detail,
+                artifacts=given,
+                at=self._observed_time(observed_at) if observed_at is not None else None,
+            )
             self._store.save(record)
             return self._load(round_id)
 
@@ -352,6 +369,7 @@ class RoundManager:
         error: Optional[str] = None,
         error_category: str = "internal",
         raw_output_ref: Optional[str] = None,
+        observed_at: Optional[Union[datetime, str]] = None,
     ) -> RoundRecord:
         """Record an attempt result; exhaust retries as soon as the last fails.
 
@@ -371,8 +389,8 @@ class RoundManager:
             raise InvalidArgumentError("raw_output_ref must be a non-empty string when provided")
         with self._lock:
             record = self._load_open(round_id)
-            if self.is_timed_out(round_id):
-                self.enforce_timeout(round_id)
+            if self._record_timed_out(record, self._observed_time(observed_at)):
+                self.enforce_timeout(round_id, observed_at=observed_at)
                 raise RoundTimedOutError(f"Round {round_id} timed out before the attempt result was accepted")
             target = next_forward_state(record.state)
             active_index = next(
@@ -383,7 +401,7 @@ class RoundManager:
             if active_index is None:
                 raise InvalidTransitionError(f"No running attempt for {target.value}")
             attempt = record.attempt_log[active_index]
-            now = self._now(attempt.started_at)
+            now = self._now(attempt.started_at, at=self._observed_time(observed_at))
             record.attempt_log[active_index] = replace(
                 attempt,
                 finished_at=now,
@@ -411,25 +429,88 @@ class RoundManager:
         record = self._load(round_id)
         if is_terminal(record.state):
             return False
-        started = datetime.fromisoformat(record.step_started_at)
-        elapsed = (self._clock().astimezone(timezone.utc) - started).total_seconds()
-        return elapsed >= record.config.step_timeout_seconds
+        return self._record_timed_out(record, self._clock().astimezone(timezone.utc))
 
-    def enforce_timeout(self, round_id: str) -> bool:
+    @staticmethod
+    def _record_timed_out(record: RoundRecord, observed_at: datetime) -> bool:
+        if is_terminal(record.state):
+            return False
+        started = datetime.fromisoformat(record.step_started_at).astimezone(timezone.utc)
+        return observed_at >= started + timedelta(seconds=record.config.step_timeout_seconds)
+
+    def step_deadline(self, round_id: str) -> datetime:
+        record = self._load(round_id)
+        started = datetime.fromisoformat(record.step_started_at).astimezone(timezone.utc)
+        return started + timedelta(seconds=record.config.step_timeout_seconds)
+
+    def remaining_timeout_seconds(self, round_id: str) -> float:
+        return max(0.0, (self.step_deadline(round_id) - self._clock().astimezone(timezone.utc)).total_seconds())
+
+    def enforce_timeout(self, round_id: str, *, observed_at: Optional[Union[datetime, str]] = None) -> bool:
         """Fail the round with a ``timeout`` error if the current step ran too long."""
         with self._lock:
-            if not self.is_timed_out(round_id):
+            record = self._load(round_id)
+            at = self._observed_time(observed_at)
+            if not self._record_timed_out(record, at):
                 return False
-            record = self._load_open(round_id)
             self.fail(
                 round_id,
                 category="timeout",
                 message=f"Step exceeded {record.config.step_timeout_seconds}s in state "
                 f"{record.state.value}",
-                retryable=True,
+                retryable=False,
                 details={"state": record.state.value, "step_timeout_seconds": record.config.step_timeout_seconds},
             )
             return True
+
+    def accept_attempt_result(
+        self,
+        round_id: str,
+        to_state: RoundState,
+        *,
+        artifacts: Mapping[str, str],
+        detail: str = "",
+        raw_output_ref: Optional[str] = None,
+        observed_at: Optional[Union[datetime, str]] = None,
+        commit_hook: Optional[Callable[[Any], None]] = None,
+    ) -> RoundRecord:
+        """Finish the running attempt and advance in one durable state update."""
+        if to_state in (RoundState.FAILED, RoundState.INCONCLUSIVE, RoundState.COMPLETED):
+            raise InvalidTransitionError("Component results cannot directly enter a terminal state")
+        with self._lock:
+            record = self._load_open(round_id)
+            completed_at = self._observed_time(observed_at)
+            if self._record_timed_out(record, completed_at):
+                self.enforce_timeout(round_id, observed_at=completed_at)
+                raise RoundTimedOutError(f"Round {round_id} timed out before the attempt result was accepted")
+            self._check_allowed(record, to_state)
+            given = self._check_artifacts(record, to_state, artifacts)
+            target = next_forward_state(record.state)
+            active_index = next(
+                (i for i in range(len(record.attempt_log) - 1, -1, -1)
+                 if record.attempt_log[i].state is target and record.attempt_log[i].outcome == "running"),
+                None,
+            )
+            if active_index is None:
+                raise InvalidTransitionError(f"No running attempt for {target.value}")
+            attempt = record.attempt_log[active_index]
+            record.attempt_log[active_index] = replace(
+                attempt,
+                finished_at=self._now(attempt.started_at, at=completed_at),
+                outcome="succeeded",
+                raw_output_ref=raw_output_ref,
+            )
+            self._append(record, to_state, detail=detail, artifacts=given, at=completed_at)
+            if commit_hook is None:
+                self._store.save(record)
+            else:
+                save_with_hook = getattr(self._store, "save_with_hook", None)
+                if callable(save_with_hook):
+                    save_with_hook(record, commit_hook)
+                else:
+                    self._store.save(record)
+                    commit_hook(None)
+            return self._load(round_id)
 
     # -- terminal exits
     def fail(
@@ -458,7 +539,12 @@ class RoundManager:
                 occurred_at=self._error_time(record),
             )
             record.outcome = "failed"
-            self._append(record, RoundState.FAILED, detail=f"{category}: {message}")
+            self._append(
+                record,
+                RoundState.FAILED,
+                detail=f"{category}: {message}",
+                attempt_error_category=category,
+            )
             self._store.save(record)
             return self._load(round_id)
 

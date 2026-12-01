@@ -2,7 +2,13 @@
 
 from .errors import WorkflowAuditError, WorkflowBlockedError, WorkflowServiceError
 from .factory import create_mongo_workflow, create_workflow
-from .models import BlueInputContext, WorkflowInvocation, WorkflowResult, WorkflowStepOutput
+from .models import (
+    BlueInputContext,
+    WorkflowExecutionContext,
+    WorkflowInvocation,
+    WorkflowResult,
+    WorkflowStepOutput,
+)
 from .runner import RoundWorkflow
 from .services import WorkflowServices
 
@@ -11,6 +17,7 @@ __all__ = [
     "RoundWorkflow",
     "WorkflowBlockedError",
     "WorkflowAuditError",
+    "WorkflowExecutionContext",
     "WorkflowResult",
     "WorkflowInvocation",
     "WorkflowServices",

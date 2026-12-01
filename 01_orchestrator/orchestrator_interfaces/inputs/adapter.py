@@ -2,12 +2,20 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any, Mapping, Optional
 
-from ..artifacts import ContractArtifactStore, save_once
+from ..artifacts import ArtifactPersistenceError, ContractArtifactStore, save_once, save_once_tracked
 from ..validation import ContractValidationError, InterfaceError, InterfaceValidator
 from round_management.states import RoundState, next_forward_state
-from round_management.errors import DuplicateRoundError, RoundNotFoundError
+from round_management.errors import (
+    ConcurrencyError,
+    DuplicateRoundError,
+    IntegrityError,
+    InvalidTransitionError,
+    RoundNotFoundError,
+    RoundTimedOutError,
+)
 from round_management.models import RoundConfig
 from ..outputs.cross_contract import IncompleteEvidenceError, InvalidCrossContract, validate_judge_evidence
 
@@ -118,6 +126,7 @@ class OrchestratorInputAdapter:
         raw_output_ref: Optional[str] = None,
         detail: str = "",
         audit_context: Optional[Mapping[str, Any]] = None,
+        result_received_at: Optional[datetime | str] = None,
     ):
         """Validate/persist one step's result, then advance the existing round.
 
@@ -142,6 +151,8 @@ class OrchestratorInputAdapter:
                 {"expected_state": expected_state.value, "received_state": state.value},
             )
         self._require_running_attempt(round_id, state)
+        if self.manager.enforce_timeout(round_id, observed_at=result_received_at):
+            raise RoundTimedOutError(f"Result for {state.value} arrived after the step deadline")
 
         supplied = dict(messages or {})
         permitted = _STATE_ARTIFACTS.get(state)
@@ -162,6 +173,14 @@ class OrchestratorInputAdapter:
                 contract = _ARTIFACT_CONTRACTS[artifact_name]
                 message = self.validator.validate(contract, payload)
                 payload_task_id = message.get("task_id")
+                if artifact_name == "judge_result" and payload_task_id is None:
+                    raise ContractValidationError(
+                        contract,
+                        [
+                            "judge_result.task_id is null and cannot be associated with this round; "
+                            "retain this unassociated result for audit handling only"
+                        ],
+                    )
                 if payload_task_id is not None and payload_task_id != round_id:
                     raise ContractValidationError(
                         contract,
@@ -177,13 +196,8 @@ class OrchestratorInputAdapter:
                 if artifact_name == "judge_result":
                     decision = message.get("decision", {})
                     status = decision.get("status") if isinstance(decision, Mapping) else None
-                    if status in ("PASS", "REJECT") and message.get("provenance", {}).get(
-                        "criteria"
-                    ) != record.config.criteria["thresholds"]:
-                        raise ContractValidationError(
-                            contract,
-                            ["judge_result.provenance.criteria differs from the frozen round criteria thresholds"],
-                        )
+                    if status in ("PASS", "REJECT"):
+                        self._validate_judge_result_provenance(record, message)
                 validated[artifact_name] = message
             missing = [
                 name for name in self._required_for(state)
@@ -216,31 +230,64 @@ class OrchestratorInputAdapter:
                 )
 
         references: dict[str, str] = {}
-        for artifact_name, payload in validated.items():
-            contract = _ARTIFACT_CONTRACTS[artifact_name]
-            reference = save_once(self.artifacts, contract, payload)
-            if not isinstance(reference, str) or not reference.strip():
-                raise InterfaceError(f"Artifact store returned an invalid reference for {contract}")
-            references[artifact_name] = reference
+        newly_saved: list[tuple[str, str]] = []
+        try:
+            for artifact_name, payload in validated.items():
+                contract = _ARTIFACT_CONTRACTS[artifact_name]
+                reference, created = save_once_tracked(self.artifacts, contract, payload)
+                if not isinstance(reference, str) or not reference.strip():
+                    raise InterfaceError(f"Artifact store returned an invalid reference for {contract}")
+                references[artifact_name] = reference
+                if created:
+                    newly_saved.append((contract, reference))
+        except Exception as save_error:
+            cleanup_errors = []
+            for contract, reference in reversed(newly_saved):
+                try:
+                    self.artifacts.delete(contract, reference)
+                except Exception as cleanup_error:
+                    cleanup_errors.append(str(cleanup_error))
+            if cleanup_errors:
+                raise ArtifactPersistenceError(
+                    "Artifact bundle save failed and rollback was incomplete: "
+                    + "; ".join(cleanup_errors),
+                    category="dependency",
+                    retryable=False,
+                ) from save_error
+            raise
 
-        self.manager.finish_attempt(round_id, "succeeded", raw_output_ref=raw_output_ref)
-        accepted = self.manager.advance(round_id, state, detail=detail, artifacts=references)
-        self._audit(
-            "component_call_completed", round_id, audit_context=audit_context,
-            step_state=state.value,
-            transition_sequence=accepted.transitions[-1].sequence,
-            status="succeeded",
-            output_contracts=tuple(validated),
-            output_contract_versions={
-                name: payload["contract_version"]
-                for name, payload in validated.items()
-                if isinstance(payload.get("contract_version"), str)
-            },
-            output_artifact_refs=references,
-            raw_output_ref=raw_output_ref,
-            validation={"status": "accepted"},
-            detail=detail or "validated contract artifacts stored and round advanced",
-        )
+        def record_completion(session: Any) -> None:
+            self._audit(
+                "component_call_completed", round_id, audit_context=audit_context,
+                session=session,
+                step_state=state.value,
+                transition_sequence=record.transitions[-1].sequence + 1,
+                status="succeeded",
+                output_contracts=tuple(validated),
+                output_contract_versions={
+                    name: payload["contract_version"]
+                    for name, payload in validated.items()
+                    if isinstance(payload.get("contract_version"), str)
+                },
+                output_artifact_refs=references,
+                raw_output_ref=raw_output_ref,
+                validation={"status": "accepted"},
+                detail=detail or "validated contract artifacts stored and round advanced",
+            )
+
+        try:
+            accepted = self.manager.accept_attempt_result(
+                round_id, state, detail=detail, artifacts=references,
+                raw_output_ref=raw_output_ref, observed_at=result_received_at,
+                commit_hook=record_completion,
+            )
+        except (ConcurrencyError, IntegrityError, InvalidTransitionError, RoundTimedOutError):
+            # A known failed transition means these newly inserted documents
+            # were never made reachable from the round. Reused artifacts are
+            # deliberately preserved.
+            for contract, reference in reversed(newly_saved):
+                self.artifacts.delete(contract, reference)
+            raise
         return accepted
 
     def accept_error_response(
@@ -250,6 +297,7 @@ class OrchestratorInputAdapter:
         *,
         raw_output_ref: Optional[str] = None,
         audit_context: Optional[Mapping[str, Any]] = None,
+        error_received_at: Optional[datetime | str] = None,
     ):
         """Persist a component error, preserving retry/failure policy in the round."""
         record = self.manager.get_round(round_id)
@@ -258,6 +306,8 @@ class OrchestratorInputAdapter:
         except ValueError as exc:
             raise InterfaceError(f"Round {round_id} has no active component step") from exc
         self._require_running_attempt(round_id, target)
+        if self.manager.enforce_timeout(round_id, observed_at=error_received_at):
+            raise RoundTimedOutError(f"Error response for {target.value} arrived after the step deadline")
         try:
             message = self.validator.validate("error_response", error_response)
             if message.get("task_id") not in (None, round_id):
@@ -274,12 +324,16 @@ class OrchestratorInputAdapter:
         reference = self.artifacts.save("error_response", message)
         category = message["category"]
         retryable = message["retryable"]
+        if category == "timeout":
+            retryable = False
+            message["retryable"] = False
         self.manager.finish_attempt(
             round_id,
             "failed",
             error=message["message"],
             error_category=category,
             raw_output_ref=raw_output_ref or reference,
+            observed_at=error_received_at,
         )
         current = self.manager.get_round(round_id)
         if not retryable and current.state not in (RoundState.FAILED, RoundState.INCONCLUSIVE, RoundState.COMPLETED):
@@ -358,6 +412,95 @@ class OrchestratorInputAdapter:
         labels = self.validator.validate("reviewed_label_set", self.artifacts.load("reviewed_label_set", refs["reviewed_label_set"]))
         validate_judge_evidence(record.config, blue, candidate_rule, baseline, candidate, labels)
 
+    def _validate_judge_result_provenance(self, record: Any, judge_result: Mapping[str, Any]) -> None:
+        """Bind every evaluated Judge result identity to this round's stored evidence."""
+        refs = record.artifacts
+        required = (
+            "candidate_rule",
+            "baseline_match_set",
+            "candidate_match_set",
+            "reviewed_label_set",
+        )
+        missing = [name for name in required if name not in refs]
+        if missing:
+            raise ContractValidationError(
+                "judge_result",
+                [f"cannot verify provenance; round is missing artifact references: {missing}"],
+            )
+
+        candidate_rule = self.validator.validate(
+            "candidate_rule", self.artifacts.load("candidate_rule", refs["candidate_rule"])
+        )
+        baseline = self.validator.validate(
+            "match_set", self.artifacts.load("match_set", refs["baseline_match_set"])
+        )
+        candidate = self.validator.validate(
+            "match_set", self.artifacts.load("match_set", refs["candidate_match_set"])
+        )
+        labels = self.validator.validate(
+            "reviewed_label_set", self.artifacts.load("reviewed_label_set", refs["reviewed_label_set"])
+        )
+
+        provenance = judge_result["provenance"]
+        summary = judge_result["evaluation_summary"]
+        expected_values = {
+            "judge_input_id": f"judge-input-{record.round_id}",
+            "provenance.baseline_match_set_id": baseline["match_set_id"],
+            "provenance.candidate_match_set_id": candidate["match_set_id"],
+            "provenance.baseline_execution_id": baseline["execution"]["execution_id"],
+            "provenance.candidate_execution_id": candidate["execution"]["execution_id"],
+            "provenance.candidate_ref": candidate_rule["candidate_id"],
+            "provenance.label_set_id": labels["label_set_id"],
+            "provenance.label_set_version": labels["label_set_version"],
+            "provenance.criteria": record.config.criteria["thresholds"],
+            "provenance.contract_versions.match_set": candidate["contract_version"],
+            "provenance.contract_versions.reviewed_label_set": labels["contract_version"],
+            "evaluation_summary.detection_id": record.config.detection["detection_id"],
+            "evaluation_summary.dataset_id": record.config.dataset["dataset_id"],
+            "evaluation_summary.dataset_version": record.config.dataset["dataset_version"],
+            "evaluation_summary.evaluation_set_id": record.config.dataset["evaluation_set_id"],
+            "evaluation_summary.total_events": labels["coverage"]["total_events"],
+            "evaluation_summary.baseline_rule_version": baseline["rule_version"],
+            "evaluation_summary.candidate_rule_version": candidate_rule["candidate_rule_version"],
+        }
+        actual_values = {
+            "judge_input_id": judge_result.get("judge_input_id"),
+            "provenance.baseline_match_set_id": provenance.get("baseline_match_set_id"),
+            "provenance.candidate_match_set_id": provenance.get("candidate_match_set_id"),
+            "provenance.baseline_execution_id": provenance.get("baseline_execution_id"),
+            "provenance.candidate_execution_id": provenance.get("candidate_execution_id"),
+            "provenance.candidate_ref": provenance.get("candidate_ref"),
+            "provenance.label_set_id": provenance.get("label_set_id"),
+            "provenance.label_set_version": provenance.get("label_set_version"),
+            "provenance.criteria": provenance.get("criteria"),
+            "provenance.contract_versions.match_set": provenance.get("contract_versions", {}).get("match_set"),
+            "provenance.contract_versions.reviewed_label_set": provenance.get("contract_versions", {}).get(
+                "reviewed_label_set"
+            ),
+            "evaluation_summary.detection_id": summary.get("detection_id"),
+            "evaluation_summary.dataset_id": summary.get("dataset_id"),
+            "evaluation_summary.dataset_version": summary.get("dataset_version"),
+            "evaluation_summary.evaluation_set_id": summary.get("evaluation_set_id"),
+            "evaluation_summary.total_events": summary.get("total_events"),
+            "evaluation_summary.baseline_rule_version": summary.get("baseline_rule_version"),
+            "evaluation_summary.candidate_rule_version": summary.get("candidate_rule_version"),
+        }
+        problems = [
+            (
+                "judge_result.provenance.criteria differs from the frozen round criteria thresholds"
+                if path == "provenance.criteria"
+                else f"{path} does not match the round's stored evidence"
+            )
+            for path, expected in expected_values.items()
+            if actual_values[path] != expected
+        ]
+        if provenance["contract_versions"]["match_set"] != baseline["contract_version"]:
+            problems.append(
+                "provenance.contract_versions.match_set does not match the stored baseline match set"
+            )
+        if problems:
+            raise ContractValidationError("judge_result", problems)
+
     def _reject_output(
         self,
         round_id: str,
@@ -405,12 +548,14 @@ class OrchestratorInputAdapter:
 
     def _audit(
         self, event_type: str, task_id: str, *,
-        audit_context: Optional[Mapping[str, Any]] = None, **fields: Any,
+        audit_context: Optional[Mapping[str, Any]] = None,
+        session: Any = None,
+        **fields: Any,
     ) -> None:
         if self.audit_writer is not None:
             merged = dict(audit_context or {})
             merged.update(fields)
-            self.audit_writer.record(event_type, task_id, **merged)
+            self.audit_writer.record(event_type, task_id, session=session, **merged)
 
 
 __all__ = ["ComponentFailure", "OrchestratorInputAdapter"]

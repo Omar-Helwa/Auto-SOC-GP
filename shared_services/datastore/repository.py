@@ -108,7 +108,7 @@ class MongoRepository:
             ) from None
 
     # -- writes ------------------------------------------------------------ #
-    def save(self, contract: str, document: dict, *, validate: bool = True) -> str:
+    def save(self, contract: str, document: dict, *, validate: bool = True, session=None) -> str:
         """Validate (if a schema exists) then insert; return the inserted id."""
         if validate:
             result = validation.validate(document, contract)
@@ -120,7 +120,8 @@ class MongoRepository:
                 raise ContractViolation(f"{contract}: {result.summary()}")
         doc = copy.deepcopy(document)  # don't mutate caller; avoid stray _id
         doc.pop("_id", None)
-        inserted = self.collection_for(contract).insert_one(doc)
+        collection = self.collection_for(contract)
+        inserted = collection.insert_one(doc) if session is None else collection.insert_one(doc, session=session)
         return str(inserted.inserted_id)
 
     # -- reads ------------------------------------------------------------- #

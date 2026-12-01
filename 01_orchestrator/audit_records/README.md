@@ -13,11 +13,10 @@ round-closed events. Use `MongoAuditRecordStore` with
 when the process exits. Query the event timeline with
 `workflow.audit_writer.store.list_for_round(round_id)`.
 
-Mongo writes use the shared repository's `audit_record` collection mapping.
-The shared repository currently has no published audit-record schema, so it
-warns and stores these documents without repository-level schema validation.
-The Orchestrator checks that audit documents contain required identifiers and
-strict JSON values, but a canonical audit schema is still needed.
+Mongo writes use the shared repository's `audit_record` collection mapping
+and the shared `00_shared_contracts/audit_records/audit_records.schema.json`
+contract. The Orchestrator also checks that audit documents contain required
+identifiers and strict JSON values before persistence.
 
 Raw output is embedded in audit documents when a service supplies it. Define
 production size limits, redaction, access, and retention rules before storing

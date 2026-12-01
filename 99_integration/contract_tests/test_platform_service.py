@@ -738,9 +738,9 @@ def _assembled_services(platform):
         def __init__(self, inner, name):
             self.inner, self.name = inner, name
 
-        def run(self, payload):
+        def run(self, payload, *, execution_context=None):
             calls[self.name] += 1
-            return self.inner.run(payload)
+            return self.inner.run(payload, execution_context=execution_context)
 
     services = runner.SimpleNamespace(
         red=WorkflowComponentAdapter(red.build_red_service(provider="mock"), "red_proposal"),
@@ -770,7 +770,7 @@ def test_orchestrated_round_reaches_the_judge_with_measured_evidence(make_platfo
     task_id = f"assembled-test-{uuid4().hex}"
     outcome = RoundController(mongo_repo, services).run_round(round_request(task_id))
 
-    assert outcome.state == "completed", getattr(outcome.record, "error", None)
+    assert outcome.state == "completed", (getattr(outcome.record, "error", None) or {}).get("message")
     assert calls == {"blue": 1, "judge": 1}
     judge = mongo_repo.find_by_task("judge_result", task_id)[-1]
     assert judge["decision"]["status"] == "PASS"
@@ -778,6 +778,25 @@ def test_orchestrated_round_reaches_the_judge_with_measured_evidence(make_platfo
     assert len(operator.prompts) == 3
     candidate_rule = mongo_repo.find_by_task("candidate_rule", task_id)[-1]
     assert server.searches[-1]["search"] == [candidate_rule["compiled_rule"]["text"]]
+
+    # The Judge's provenance is bound to the stored evidence it judged.
+    judge = mongo_repo.find_by_task("judge_result", task_id)[-1]
+    candidate_matches = [m for m in mongo_repo.find_by_task("match_set", task_id) if m["role"] == "candidate"]
+    assert judge["provenance"]["candidate_ref"] == candidate_rule["candidate_id"]
+    assert judge["provenance"]["candidate_match_set_id"] == candidate_matches[-1]["match_set_id"]
+
+    # Every audit event of the round conforms to the shared audit_record contract.
+    from shared_services.datastore.validation import validate
+
+    events = mongo_repo.find_by_task("audit_record", task_id)
+    assert {e["event_type"] for e in events} >= {
+        "round_opened", "component_call_started", "component_input_prepared",
+        "component_call_completed", "round_closed",
+    }
+    for event in events:
+        event = {k: v for k, v in event.items() if k != "_id"}
+        result = validate(event, "audit_record")
+        assert result is not None and result.ok, result.summary() if result else "no audit schema"
 
 
 def test_orchestrated_round_stops_before_blue_and_judge_on_unreviewed_labels(
@@ -829,7 +848,7 @@ def test_live_shaped_export_without_fields_reaches_the_judge(make_platform, lab,
     request["dataset"] = dataset
     outcome = RoundController(mongo_repo, services).run_round(request)
 
-    assert outcome.state == "completed", getattr(outcome.record, "error", None)
+    assert outcome.state == "completed", (getattr(outcome.record, "error", None) or {}).get("message")
     assert calls == {"blue": 1, "judge": 1}
     assert mongo_repo.find_by_task("judge_result", task_id)[-1]["decision"]["status"] == "PASS"
     telemetry = mongo_repo.find_by_task("telemetry_evidence", task_id)[-1]
@@ -837,3 +856,71 @@ def test_live_shaped_export_without_fields_reaches_the_judge(make_platform, lab,
     assert all("User" in event["fields"] for event in telemetry["events"])
     baseline = mongo_repo.find_by_task("match_set", task_id)
     assert {m["event_id"] for m in baseline[0]["matches"]} <= set(stable.values())
+
+
+# ------------------------------------------------------------ step deadlines
+
+
+class _Deadline:
+    """Minimal stand-in for workflow.WorkflowExecutionContext."""
+
+    def __init__(self, remaining: float = 60.0) -> None:
+        self.remaining_seconds = remaining
+        self.cancelled = False
+
+    def raise_if_cancelled(self) -> None:
+        if self.cancelled or self.remaining_seconds <= 0:
+            raise ServiceAdapterError("step deadline passed", category="timeout")
+
+
+def _guarded_platform(server, tmp_path, confirm):
+    store = EvidenceStore(tmp_path / "evidence")
+    guard = platform_module.DeadlineGuardedAuthorizer(
+        ManualCLIApprovalAuthorizer(INDEX, require_binding=True, confirm=confirm)
+    )
+    client = SplunkClient(
+        SplunkConfig(base_url=f"http://127.0.0.1:{server.server_port}", username="test-user",
+                     password="test-password", allow_insecure_http=True),
+        guard,
+    )
+    return platform_module.SplunkPlatformService(
+        ProposalExecutionService(client, store), store,
+        settings=platform_module.PlatformSearchSettings(index=INDEX, max_events=100),
+        edit_constraints=EDIT_CONSTRAINTS, prepared_root=tmp_path / "prepared",
+        deadline_guard=guard,
+    )
+
+
+def test_expired_step_runs_no_search_and_asks_for_no_approval(make_platform, server, tmp_path, lab):
+    prompts = []
+    platform = _guarded_platform(server, tmp_path, lambda prompt: prompts.append(prompt) or "no")
+    with pytest.raises(ServiceAdapterError) as error:
+        platform.collect_telemetry(round_request("round-test-1"), red_proposal("round-test-1"),
+                                   execution_context=_Deadline(remaining=0))
+    assert error.value.category == "timeout"
+    assert prompts == [] and server.searches == []
+
+
+def test_approval_typed_after_the_deadline_does_not_run_the_search(make_platform, server, tmp_path, lab):
+    context = _Deadline()
+
+    def late_operator(prompt):
+        context.cancelled = True  # the Orchestrator gave up while the prompt was open
+        reference = next(line.split(": ", 1)[1] for line in prompt.splitlines()
+                         if line.startswith("Approval reference: "))
+        return f"APPROVE {reference}"
+
+    platform = _guarded_platform(server, tmp_path, late_operator)
+    with pytest.raises(ServiceAdapterError, match="deadline passed") as error:
+        platform.collect_telemetry(round_request("round-test-1"), red_proposal("round-test-1"),
+                                   execution_context=context)
+    assert error.value.category == "timeout"
+    assert server.searches == []
+
+
+def test_guarded_search_within_the_deadline_runs(make_platform, server, tmp_path, lab, operator):
+    platform = _guarded_platform(server, tmp_path, operator)
+    output = platform.collect_telemetry(round_request("round-test-1"), red_proposal("round-test-1"),
+                                        execution_context=_Deadline())
+    assert output.raw_output_ref.startswith("evidence_store:")
+    assert len(server.searches) == 1

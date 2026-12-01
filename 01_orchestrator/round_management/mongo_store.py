@@ -24,6 +24,7 @@ example ``db["rounds"].with_options(write_concern=WriteConcern(w="majority"))``.
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any, Callable, List, Optional
 
 from .contracts import TASK_ID_PATTERN
@@ -33,7 +34,7 @@ from .store import RoundStore
 
 try:  # pragma: no cover - exercised implicitly
     from bson.errors import BSONError
-    from pymongo.errors import DuplicateKeyError, PyMongoError, WriteError
+    from pymongo.errors import DuplicateKeyError, OperationFailure, PyMongoError, WriteError
 
     _HAVE_PYMONGO = True
 except ImportError:  # pragma: no cover
@@ -51,8 +52,12 @@ except ImportError:  # pragma: no cover
     class DuplicateKeyError(WriteError):  # type: ignore[no-redef]
         pass
 
+    class OperationFailure(PyMongoError):  # type: ignore[no-redef]
+        code = None
+
 
 DEFAULT_COLLECTION = "rounds"
+log = logging.getLogger(__name__)
 
 
 class MongoRoundStore(RoundStore):
@@ -104,7 +109,7 @@ class MongoRoundStore(RoundStore):
         except (KeyError, TypeError, ValueError, RoundManagementError) as exc:
             raise IntegrityError(f"Round {round_id}: stored document is not a valid round record") from exc
 
-    def save(self, record: RoundRecord) -> None:
+    def save(self, record: RoundRecord, *, session: Any = None) -> None:
         self._check_id(record.round_id)
         data = record.to_dict()
         data["revision"] = record.revision + 1
@@ -117,11 +122,20 @@ class MongoRoundStore(RoundStore):
         document["task_id"] = record.config.task_id
         try:
             if record.revision == 0:
-                self._coll.insert_one(document)
+                if session is None:
+                    self._coll.insert_one(document)
+                else:
+                    self._coll.insert_one(document, session=session)
             else:
-                result = self._coll.replace_one(
-                    {"_id": record.round_id, "revision": record.revision}, document
-                )
+                if session is None:
+                    result = self._coll.replace_one(
+                        {"_id": record.round_id, "revision": record.revision}, document
+                    )
+                else:
+                    result = self._coll.replace_one(
+                        {"_id": record.round_id, "revision": record.revision}, document,
+                        session=session,
+                    )
                 if result.matched_count != 1:
                     raise ConcurrencyError(
                         f"Round {record.round_id} changed or was never stored "
@@ -133,9 +147,52 @@ class MongoRoundStore(RoundStore):
             raise ConcurrencyError(f"Round {record.round_id} already exists") from exc
         except (BSONError, OverflowError, WriteError) as exc:
             raise IntegrityError(f"Round {record.round_id}: MongoDB rejected the document: {exc}") from exc
+        except OperationFailure as exc:
+            if getattr(exc, "code", None) == 20:
+                raise
+            raise self._unavailable(exc) from exc
         except PyMongoError as exc:
             raise self._unavailable(exc) from exc
         record.revision += 1
+
+    def save_with_hook(self, record: RoundRecord, hook: Callable[[Any], None]) -> None:
+        """Commit a round revision and its audit append in one Mongo transaction."""
+        client = getattr(getattr(self._coll, "database", None), "client", None)
+        start_session = getattr(client, "start_session", None)
+        if not callable(start_session):
+            # Lightweight repository fakes used by isolated tests have no
+            # Mongo session API; real PyMongo collections always do.
+            self.save(record)
+            hook(None)
+            return
+        original_revision = record.revision
+        try:
+            session_scope = start_session()
+        except NotImplementedError:
+            # In-memory drivers such as mongomock have no sessions. Nothing has
+            # been written yet, so commit the two writes separately.
+            log.warning("Mongo sessions are unavailable; committing round state and its audit event separately")
+            self.save(record)
+            hook(None)
+            return
+        try:
+            with session_scope as session:
+                with session.start_transaction():
+                    self.save(record, session=session)
+                    hook(session)
+        except OperationFailure as exc:
+            # Mongo standalone servers reject transactions with code 20. Keep
+            # existing local/dev deployments operational, while logging that
+            # this write is best-effort rather than atomic.
+            if getattr(exc, "code", None) != 20:
+                raise
+            record.revision = original_revision
+            log.warning(
+                "MongoDB transactions are unavailable; committing round state "
+                "and its audit event separately"
+            )
+            self.save(record)
+            hook(None)
 
     def list_ids(self) -> List[str]:
         rows = self._call(lambda: list(self._coll.find({}, {"_id": 1})))

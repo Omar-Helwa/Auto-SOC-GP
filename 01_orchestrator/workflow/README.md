@@ -29,12 +29,19 @@ verification, and candidate execution.
 order. `run_open_round(round_id)` continues a saved nonterminal round when
 there is no active attempt. Retryable failures are persisted through the
 `error_response` contract and retried within the frozen attempt limit. A
-nonretryable failure closes the round. Stale-attempt recovery is not
-implemented.
+nonretryable failure closes the round. If a process restarts while an attempt
+is still `running`, the workflow refuses to dispatch a duplicate call; after
+the step deadline it closes the round as timed out with completion unknown.
 
-Step timeouts are checked when results or transitions are accepted. Synchronous
-service calls are not cancelled when a timeout expires, so the timeout is not
-a hard bound on blocked service calls.
+Each service call runs in a bounded worker and receives a
+`WorkflowExecutionContext` (deadline, cancellation signal, and idempotency key
+`autosoc:<round_id>:<state>`). At the step deadline the workflow closes the
+round as a nonretryable timeout and discards any late result before validation
+or persistence. Python cannot stop a call that ignores cancellation, so
+services must check `execution_context.raise_if_cancelled()` before side
+effects. At most eight calls run per `RoundWorkflow` (`max_in_flight_calls`).
+Each attempt's time, including the time an operator takes to approve a Splunk
+search, counts against `limits.step_timeout_seconds` (default 300).
 
 ## Audit and artifacts
 
@@ -43,11 +50,15 @@ round-closed events. Events link to input/output artifact references, attempts,
 state transitions, validation results, execution references, component output,
 errors, and Judge decisions. Exact-payload retries reuse artifacts, while the
 round record only treats artifacts attached to its transition history as
-accepted. Failed multi-artifact writes can leave unreferenced documents.
+accepted. Artifacts inserted before a known bundle-save or transition failure
+are deleted; an ambiguous network failure can still leave an unreferenced
+document.
 
-Mongo audit writes use the shared repository's `audit_record` mapping. The
-repository currently stores these documents without repository-level schema
-validation because a shared audit schema is not published.
+Mongo audit writes use the shared repository's `audit_record` mapping and are
+validated against `00_shared_contracts/audit_records`. On a transaction-capable
+Mongo (replica set or sharded cluster, including Atlas), the component-success
+transition and its `component_call_completed` event commit together.
+Standalone Mongo and `mongomock` write them separately.
 
 ## Integration requirements
 

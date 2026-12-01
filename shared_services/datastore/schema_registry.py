@@ -40,6 +40,7 @@ SCHEMA_FILES: dict[str, Path] = {
     "judge_result": SHARED / "judge_result" / "judge_result.schema.json",
     "feedback_record": SHARED / "feedback_record" / "feedback_record.schema.json",
     "error_response": SHARED / "error_response" / "error_response.schema.json",
+    "audit_record": SHARED / "audit_records" / "audit_records.schema.json",
     # Non-boundary / citation schemas:
     "red_input": RED / "interfaces" / "inputs" / "red_input.schema.json",
     "evidence_reference": SHARED / "telemetry_evidence" / "evidence_reference.schema.json",
