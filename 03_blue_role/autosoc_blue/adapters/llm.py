@@ -89,4 +89,5 @@ class LLMProposer:
             raise ProposerError(f"model unavailable: {exc}") from exc
         draft = parse_draft(response.text)
         draft.source = f"llm:{response.model_id}"
+        draft.prompt_version = prompt["version"]
         return draft

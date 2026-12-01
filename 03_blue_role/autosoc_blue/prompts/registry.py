@@ -13,10 +13,16 @@ from pathlib import Path
 from ..core.context import BlueContext
 
 PROMPTS_DIR = Path(__file__).resolve().parent
-LATEST = "blue-system@0.1.0"
+# Registered versions, same ids as round_request.versions.blue_prompt. Existing
+# versions are never edited in place: a change means a new version and new files.
+#   0.1.0  first Blue prompt.
+#   0.2.0  adds the judge feedback block of earlier rounds (see core/feedback.py).
 _FILES = {
     "blue-system@0.1.0": ("blue_system.v0_1_0.md", "blue_task.v0_1_0.md"),
+    "blue-system@0.2.0": ("blue_system.v0_2_0.md", "blue_task.v0_2_0.md"),
 }
+DEFAULT_PROMPT_VERSION = "blue-system@0.2.0"
+LATEST = DEFAULT_PROMPT_VERSION  # an unknown version falls back to this one
 MAX_FIELD_CHARS = 1200  # long values are shortened ONLY inside the prompt
 
 INPUT_OPEN, INPUT_CLOSE = "<blue_input>", "</blue_input>"
@@ -40,9 +46,25 @@ def _case(case) -> dict:
     }
 
 
+def known_versions() -> list[str]:
+    return sorted(_FILES)
+
+
+def resolve_version(version: str | None) -> str:
+    """The registered version that will actually be used for ``version``."""
+    return version if version in _FILES else LATEST
+
+
+def _judge_feedback_block(ctx: BlueContext) -> str:
+    feedback = getattr(ctx, "feedback", None)
+    text = feedback.prompt_block() if feedback is not None else ""
+    return f"\n<judge_feedback>\n{text}\n</judge_feedback>\n" if text else ""
+
+
 def render(version: str, ctx: BlueContext, feedback: list[str] | None = None) -> dict:
-    sys_file, task_file = _FILES.get(version, _FILES[LATEST])
-    resolved = version if version in _FILES else LATEST
+    """{"system", "task", "version"}; ``version`` is the one really used (recorded in the proposal)."""
+    resolved = resolve_version(version)
+    sys_file, task_file = _FILES[resolved]
     system = (PROMPTS_DIR / sys_file).read_text(encoding="utf-8")
     template = (PROMPTS_DIR / task_file).read_text(encoding="utf-8")
 
@@ -101,6 +123,7 @@ def render(version: str, ctx: BlueContext, feedback: list[str] | None = None) ->
         "max_edits": str(c.max_edits),
         "prior_edits": prior,
         "feedback_block": feedback_block,
+        "judge_feedback_block": _judge_feedback_block(ctx),
         "input_json": json.dumps(data, indent=2, ensure_ascii=False),
     })
     return {"system": system, "task": task, "version": resolved}

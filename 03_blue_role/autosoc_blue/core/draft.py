@@ -15,3 +15,4 @@ class Draft:
     expected_effect: str | None = None
     rationale: str | None = None
     source: str = "unknown"  # which proposer made it
+    prompt_version: str | None = None  # prompt version used by a model proposer (None: no prompt)
