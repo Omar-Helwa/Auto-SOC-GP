@@ -128,6 +128,29 @@ def _model_id(provider: str) -> str:
     return "mock-and-deterministic"
 
 
+def _grant_refusal(args: argparse.Namespace, round_request: Mapping) -> str | None:
+    """Check, before any search, that this exact round is inside the approved plan."""
+    if args.approval_grant is None:
+        return "--approval-mode grant needs --approval-grant FILE"
+    batch_approval = _load_adapter("batch_approval")
+    try:
+        grant = batch_approval.load_grant(args.approval_grant)
+    except batch_approval.GrantError as exc:
+        return str(exc)
+    task = batch_approval.grant_task(grant, round_request["task_id"])
+    if task is None:
+        return f"task {round_request['task_id']} is not in grant {grant['grant_id']}"
+    if task["detection_id"] != round_request["detection"]["detection_id"]:
+        return "the grant approves a different detection for this task"
+    dataset = round_request["dataset"]
+    for key, value in grant["dataset"].items():
+        if str(dataset.get(key)) != value:
+            return f"dataset {key} differs from the grant"
+    if (args.earliest_time, args.latest_time) != (grant["earliest_time"], grant["latest_time"]):
+        return "the time range differs from the grant"
+    return None
+
+
 def _hosted_model_refusal(
     provider: str, label_sources: list[str], allow_public: bool, allow_lab: bool = False
 ) -> str | None:
@@ -172,6 +195,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--allow-lab-telemetry-to-hosted-model", action="store_true",
                         help="Confirm that lab (non-public) telemetry fields may be sent to the "
                              "hosted provider; implies the public-dataset confirmation")
+    parser.add_argument("--approval-mode", choices=["interactive", "grant"], default="interactive",
+                        help="interactive: type APPROVE for every Splunk search (default). "
+                             "grant: searches inside an operator-approved batch plan "
+                             "(--approval-grant) are approved without a prompt")
+    parser.add_argument("--approval-grant", type=Path, default=None,
+                        help="batch approval grant file (see 99_integration/adapters/batch_approval.py)")
     parser.add_argument("--preflight-only", action="store_true",
                         help="Check configuration, labels, and rule scope; no network calls")
     args = parser.parse_args(argv)
@@ -197,6 +226,16 @@ def main(argv: list[str] | None = None) -> int:
         print(f"No default edit constraints for {detection_id}; pass --edit-constraints FILE.")
         return 2
 
+    approval_grant = None
+    if args.approval_mode == "grant":
+        refusal = _grant_refusal(args, round_request)
+        if refusal:
+            print(f"Approval grant refused: {refusal}")
+            return 2
+        approval_grant = args.approval_grant
+    elif args.approval_grant is not None:
+        print("--approval-grant needs --approval-mode grant.")
+        return 2
     try:
         platform = platform_module.build_splunk_platform_service(
             edit_constraints=edit_constraints,
@@ -204,6 +243,7 @@ def main(argv: list[str] | None = None) -> int:
             evidence_dir=args.evidence_dir or platform_module.DEFAULT_EVIDENCE_DIR,
             earliest_time=args.earliest_time,
             latest_time=args.latest_time,
+            approval_grant=approval_grant,
         )
     except ValueError as exc:
         print(f"Platform configuration refused: {exc}")

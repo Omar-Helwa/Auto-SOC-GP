@@ -32,3 +32,6 @@ venv/
 05_platform_integrations/labelled_data/public_datasets/**/review*.csv
 # Lab capture output from Invoke-BenignPsScenarios.ps1 (raw lab telemetry)
 **/capture_output/
+
+# Analysis outputs and batch logs (round data, lab paths, approved SPL)
+99_integration/reports/analysis/
