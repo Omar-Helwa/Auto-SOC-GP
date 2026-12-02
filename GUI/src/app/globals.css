@@ -1,0 +1,22 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  body { @apply bg-surface-canvas text-on-surface font-body antialiased; }
+  :focus-visible { @apply outline-none ring-2 ring-primary ring-offset-2; }
+}
+
+@keyframes nodePulse {
+  0%, 100% { box-shadow: 0 0 0 0 var(--pulse, rgba(37, 99, 235, 0.28)); }
+  50% { box-shadow: 0 0 0 8px transparent; }
+}
+.pulse-blue { --pulse: rgba(37, 99, 235, 0.28); animation: nodePulse 1.8s ease-in-out infinite; }
+.pulse-red { --pulse: rgba(220, 38, 38, 0.28); animation: nodePulse 1.8s ease-in-out infinite; }
+.pulse-green { --pulse: rgba(22, 163, 74, 0.28); animation: nodePulse 1.8s ease-in-out infinite; }
+.pulse-purple { --pulse: rgba(124, 58, 237, 0.28); animation: nodePulse 1.8s ease-in-out infinite; }
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-flow-beam, .pulse-blue, .pulse-red, .pulse-green, .pulse-purple { animation: none !important; }
+  * { scroll-behavior: auto !important; transition-duration: 0ms !important; }
+}
