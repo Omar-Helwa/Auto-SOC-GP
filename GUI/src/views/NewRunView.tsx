@@ -6,6 +6,7 @@ import { useStatus } from "@/components/layout/status-context";
 import { fetchJson, useApi } from "@/lib/api-client";
 import { formatCount } from "@/lib/format";
 import type { DatasetSummary, DatasetsResponse, PreflightResponse } from "@/types/api";
+import { authHeaders, LaunchPanel, TokenField } from "./LaunchPanel";
 
 const field = "w-full rounded border border-outline bg-surface px-md py-sm text-body-md";
 
@@ -37,6 +38,10 @@ export function NewRunView() {
   const [detId, setDetId] = useState<string | null>(null);
   const [pre, setPre] = useState<{ phase: "idle" | "running" | "done" | "error"; data?: PreflightResponse; error?: string }>({ phase: "idle" });
   const [provider, setProvider] = useState("mock");
+  const [hostedOk, setHostedOk] = useState(false);
+  const [launchId, setLaunchId] = useState<string | null>(null);
+  const [startError, setStartError] = useState<string | null>(null);
+  const hosted = provider === "groq" || provider === "xai";
 
   const all = sets.status === "success" ? sets.data.datasets : [];
   const filtered = useMemo(() => all.filter((d) => `${d.evaluationSetId} ${d.datasetId ?? ""}`.toLowerCase().includes(query.trim().toLowerCase())), [all, query]);
@@ -55,7 +60,7 @@ export function NewRunView() {
   const det = ds?.detections.find((x) => x.detectionId === detId) ?? null;
   const launch = status.status === "success" ? status.data.launch : null;
   const preflightPassed = pre.phase === "done" && pre.data?.passed === true;
-  const canStart = preflightPassed && launch?.available === true;
+  const canStart = preflightPassed && launch?.available === true && !launchId && (!hosted || hostedOk);
   const step = !setId ? 1 : !detId ? 2 : !preflightPassed ? 3 : 4;
   const startReason = !setId || !detId ? "Choose a dataset and a detection." : pre.phase === "running" ? "Preflight is running." : !preflightPassed ? "Preflight has blockers." : launch && !launch.available ? launch.reason : "";
 
@@ -187,18 +192,36 @@ export function NewRunView() {
         </div>
         <details className="rounded border border-outline-variant bg-surface-container-low p-sm text-body-sm">
           <summary className="cursor-pointer text-label-lg">Advanced options</summary>
-          <p className="mt-xs text-on-surface-variant">Retry budget and step timeout come from the frozen round-request template (defaults: 2 attempts, 300 s). They are not editable here. Each Splunk search still needs terminal approval.</p>
+          <p className="mt-xs text-on-surface-variant">Retry budget and step timeout come from the frozen round-request template (defaults: 2 attempts, 300 s). They are not editable here. Each Splunk search is shown below with its exact SPL and runs only after you approve it.</p>
         </details>
+        <div className="grid md:grid-cols-2 gap-md">
+          <TokenField />
+          {hosted && (
+            <label className="flex items-start gap-sm text-body-sm">
+              <input type="checkbox" className="mt-1" checked={hostedOk} onChange={(e) => setHostedOk(e.target.checked)} />
+              <span>I confirm the projected fields of this set&apos;s lab and public events may be sent to {provider}.</span>
+            </label>
+          )}
+        </div>
+        {startError && <p className="text-body-sm text-error" role="alert">{startError}</p>}
         <div className="flex items-center justify-between gap-md flex-wrap">
           <p className="text-body-sm text-on-surface-variant max-w-2xl" aria-live="polite">{canStart ? `Preflight passed. Ready to launch ${setId}.` : startReason}</p>
           <button type="button" disabled={!canStart} aria-describedby="start-reason" className="inline-flex items-center gap-sm px-lg py-sm rounded bg-primary text-on-primary text-label-lg hover:opacity-90 disabled:bg-surface-container disabled:text-muted disabled:cursor-not-allowed"
-            onClick={async () => { try { await fetchJson("/api/runs", { method: "POST" }); } catch { /* the API reports why nothing started */ } }}>
+            onClick={async () => {
+              setStartError(null);
+              try {
+                const r = await fetchJson<{ launchId: string }>("/api/runs", { method: "POST", headers: authHeaders(),
+                  body: JSON.stringify({ evaluationSetId: setId, detectionId: detId, provider, confirmHostedTelemetry: hostedOk }) });
+                setLaunchId(r.launchId);
+              } catch (e) { setStartError(e instanceof Error ? e.message : "The run did not start."); }
+            }}>
             <Play className="w-4 h-4" aria-hidden="true" />Start Run
           </button>
         </div>
         <span id="start-reason" className="sr-only">{startReason}</span>
         {!canStart && !ds && <Unavailable>Start stays disabled until a dataset, detection and passing preflight exist.</Unavailable>}
       </Card>
+      {launchId && <LaunchPanel launchId={launchId} onClose={() => setLaunchId(null)} />}
     </>
   );
 }

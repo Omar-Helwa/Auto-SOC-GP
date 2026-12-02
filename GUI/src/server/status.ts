@@ -3,12 +3,13 @@ import { listDatasets } from "./datasets";
 import { envVar } from "./env";
 import { getDb, MongoUnavailableError } from "./mongo";
 import { activeRun } from "./runs";
+import { ensureBridge } from "./launcher";
 
 export const LAUNCH_UNAVAILABLE: LaunchCapability = {
-  available: false,
+  available: true,
   reason:
-    "No run-launch bridge exists. The Python runner asks for each Splunk search approval on an interactive terminal (TTY), " +
-    "so it cannot be started and approved from a browser without changing Python code. Start runs from a terminal.",
+    "Runs start from the GUI with the launch token printed in the GUI server console. " +
+    "Each Splunk search is shown here with its exact SPL and runs only after you approve it.",
 };
 
 export async function mongoStatus(): Promise<ConnectionStatus> {
@@ -31,6 +32,7 @@ export function splunkStatus(): ConnectionStatus {
 }
 
 export async function liveStatus(): Promise<StatusResponse> {
+  ensureBridge();
   const mongo = await mongoStatus();
   let active = null;
   if (mongo.status === "connected") {

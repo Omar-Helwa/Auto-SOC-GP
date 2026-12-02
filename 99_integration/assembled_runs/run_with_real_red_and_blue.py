@@ -195,10 +195,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--allow-lab-telemetry-to-hosted-model", action="store_true",
                         help="Confirm that lab (non-public) telemetry fields may be sent to the "
                              "hosted provider; implies the public-dataset confirmation")
-    parser.add_argument("--approval-mode", choices=["interactive", "grant"], default="interactive",
+    parser.add_argument("--approval-mode", choices=["interactive", "grant", "channel"], default="interactive",
                         help="interactive: type APPROVE for every Splunk search (default). "
                              "grant: searches inside an operator-approved batch plan "
-                             "(--approval-grant) are approved without a prompt")
+                             "(--approval-grant) are approved without a prompt. "
+                             "channel: each search is asked over files in --approval-channel "
+                             "(used by the GUI launcher)")
+    parser.add_argument("--approval-channel", type=Path, default=None,
+                        help="existing directory for approval request/response files")
+    parser.add_argument("--approval-timeout", type=float, default=600.0,
+                        help="seconds to wait for each channel approval (default 600)")
     parser.add_argument("--approval-grant", type=Path, default=None,
                         help="batch approval grant file (see 99_integration/adapters/batch_approval.py)")
     parser.add_argument("--preflight-only", action="store_true",
@@ -236,6 +242,15 @@ def main(argv: list[str] | None = None) -> int:
     elif args.approval_grant is not None:
         print("--approval-grant needs --approval-mode grant.")
         return 2
+    approval_channel = None
+    if args.approval_mode == "channel":
+        if args.approval_channel is None or not args.approval_channel.is_dir():
+            print("--approval-mode channel needs an existing --approval-channel directory.")
+            return 2
+        approval_channel = args.approval_channel
+    elif args.approval_channel is not None:
+        print("--approval-channel needs --approval-mode channel.")
+        return 2
     try:
         platform = platform_module.build_splunk_platform_service(
             edit_constraints=edit_constraints,
@@ -244,6 +259,8 @@ def main(argv: list[str] | None = None) -> int:
             earliest_time=args.earliest_time,
             latest_time=args.latest_time,
             approval_grant=approval_grant,
+            approval_channel=approval_channel,
+            approval_timeout_seconds=args.approval_timeout,
         )
     except ValueError as exc:
         print(f"Platform configuration refused: {exc}")

@@ -3,7 +3,7 @@ import { demoRuns } from "@/demo/data";
 import { errorResponse, fromError, ok } from "@/server/api";
 import { isDemoMode } from "@/server/env";
 import { HISTORY_LIMIT, latestRuns, parseCursor } from "@/server/runs";
-import { LAUNCH_UNAVAILABLE } from "@/server/status";
+import { authorize, BridgeError, startLaunch, type Provider } from "@/server/launcher";
 import type { RunsResponse } from "@/types/api";
 
 export const dynamic = "force-dynamic";
@@ -26,7 +26,22 @@ export async function GET(req: NextRequest) {
   }
 }
 
-/** Typed boundary for starting a run. No launch bridge exists yet, so this never claims a start. */
-export async function POST() {
-  return errorResponse("launch_bridge_unavailable", LAUNCH_UNAVAILABLE.reason, 501);
+/** Starts a run through the launch bridge (token-protected, localhost only). */
+export async function POST(req: NextRequest) {
+  if (isDemoMode()) return errorResponse("demo_mode", "Runs cannot be started in demo mode.", 400);
+  try {
+    authorize(req);
+    const body = (await req.json().catch(() => null)) as Record<string, unknown> | null;
+    if (!body) return errorResponse("bad_request", "JSON body required.", 400);
+    const launch = await startLaunch({
+      evaluationSetId: String(body.evaluationSetId ?? ""),
+      detectionId: String(body.detectionId ?? ""),
+      provider: String(body.provider ?? "") as Provider,
+      confirmHostedTelemetry: body.confirmHostedTelemetry === true,
+    });
+    return ok({ launchId: launch.id, taskId: launch.taskId });
+  } catch (e) {
+    if (e instanceof BridgeError) return errorResponse(e.code, e.message, e.status);
+    return fromError(e);
+  }
 }

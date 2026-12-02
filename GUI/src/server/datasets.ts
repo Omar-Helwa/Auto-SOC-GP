@@ -16,10 +16,34 @@ async function readJson(file: string): Promise<unknown | null> {
   }
 }
 
-async function labelCoverage(setDir: string): Promise<boolean | null> {
-  const labels = obj(await readJson(path.join(setDir, "labels", "reviewed_label_set.json")));
+interface LabelFacts {
+  complete: boolean | null;
+  totalEvents: number | null;
+  unlabeled: number | null;
+  allReviewed: boolean | null;
+}
+
+/**
+ * Facts read from labels/reviewed_label_set.json. ``unlabeled`` is the number
+ * of covered events that have no attack/benign label entry, counted from the
+ * file (the builders write one label per event, so this is usually 0).
+ */
+async function labelFacts(setDir: string): Promise<LabelFacts> {
+  const raw = await readJson(path.join(setDir, "labels", "reviewed_label_set.json"));
+  if (!raw) return { complete: null, totalEvents: null, unlabeled: null, allReviewed: null };
+  const labels = obj(raw);
   const coverage = obj(labels.coverage);
-  return typeof coverage.complete === "boolean" ? coverage.complete : null;
+  const total = num(coverage.total_events);
+  const entries = Array.isArray(labels.labels) ? labels.labels.map(obj) : null;
+  const labelled = entries
+    ? entries.filter((l) => l.label === "attack" || l.label === "benign").length
+    : null;
+  return {
+    complete: typeof coverage.complete === "boolean" ? coverage.complete : null,
+    totalEvents: total,
+    unlabeled: total !== null && labelled !== null ? Math.max(0, total - labelled) : null,
+    allReviewed: entries ? entries.length > 0 && entries.every((l) => obj(l.review).status === "reviewed") : null,
+  };
 }
 
 async function detections(setDir: string): Promise<DetectionSummary[]> {
@@ -54,6 +78,15 @@ export async function readDataset(setDir: string): Promise<DatasetSummary | null
   const counts = obj(manifest.counts);
   const evaluationSetId = str(manifest.evaluation_set_id) ?? str(dataset.evaluation_set_id);
   if (!evaluationSetId) return null;
+  const facts = await labelFacts(setDir);
+  const attack = num(counts.attack);
+  const benign = num(counts.benign);
+  // Builders do not write judge_ready; when the manifest is silent, derive it
+  // from the label file: complete coverage, every label reviewed, nothing
+  // unlabeled, and both classes present. An explicit manifest value wins.
+  const derivedJudgeReady =
+    facts.complete === true && facts.allReviewed === true && facts.unlabeled === 0 &&
+    (attack ?? 0) > 0 && (benign ?? 0) > 0;
   const reasons = Array.isArray(manifest.judge_readiness_reasons)
     ? manifest.judge_readiness_reasons.filter((r): r is string => typeof r === "string")
     : [];
@@ -63,13 +96,13 @@ export async function readDataset(setDir: string): Promise<DatasetSummary | null
     datasetId: str(manifest.dataset_id) ?? str(dataset.dataset_id),
     datasetVersion: str(manifest.dataset_version) ?? str(dataset.dataset_version),
     checksum: str(manifest.evaluation_set_checksum),
-    events: num(counts.events),
-    attack: num(counts.attack),
-    benign: num(counts.benign),
-    unlabeled: num(counts.unlabeled),
-    labelCoverageComplete: await labelCoverage(setDir),
+    events: num(counts.events) ?? facts.totalEvents,
+    attack,
+    benign,
+    unlabeled: num(counts.unlabeled) ?? facts.unlabeled,
+    labelCoverageComplete: facts.complete,
     labelsStatus: str(manifest.labels_status),
-    manifestJudgeReady: typeof manifest.judge_ready === "boolean" ? manifest.judge_ready : null,
+    manifestJudgeReady: typeof manifest.judge_ready === "boolean" ? manifest.judge_ready : derivedJudgeReady,
     manifestReasons: reasons,
     splunkIndex: str(manifest.splunk_index),
     detections: await detections(setDir),
@@ -115,7 +148,7 @@ export function datasetBlockers(ds: DatasetSummary, detectionId: string): string
   const out: string[] = [];
   if (ds.labelCoverageComplete === null) out.push("Label set file is missing or unreadable.");
   else if (!ds.labelCoverageComplete) out.push("Labels are not marked complete (coverage.complete is false); human review has not been recorded.");
-  if (ds.manifestJudgeReady !== true) out.push("The dataset manifest does not mark this set judge-ready.");
+  if (ds.manifestJudgeReady !== true) out.push("The set is not judge-ready (manifest flag, or derived from the label file: complete, reviewed, no unlabeled events, both classes).");
   for (const r of ds.manifestReasons) out.push(`Dataset builder: ${r}`);
   if (ds.attack === null || ds.attack === 0) out.push("No attack-labelled events are available.");
   if (ds.benign === null || ds.benign === 0) out.push("No benign-labelled events are available; false positives cannot be measured.");

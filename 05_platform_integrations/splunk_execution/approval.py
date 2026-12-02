@@ -92,6 +92,7 @@ class ManualCLIApprovalAuthorizer:
         allowed_index: str,
         *,
         confirm: Callable[[str], str] | None = None,
+        request_confirm: Callable[[ApprovedSearchRequest, str, str], str] | None = None,
         allow_read_only_pipeline: bool = False,
         require_binding: bool = False,
     ) -> None:
@@ -99,6 +100,10 @@ class ManualCLIApprovalAuthorizer:
             raise ValueError("allowed_index must be one literal index name")
         self._allowed_index = allowed_index
         self._confirm = confirm
+        # Receives (request, prompt, allowed_index) and returns the operator's
+        # reply; used by the GUI approval channel. Runs only after every scope
+        # and binding check below has passed.
+        self._request_confirm = request_confirm
         self._allow_read_only_pipeline = allow_read_only_pipeline
         self._require_binding = require_binding
         self.last_refusal: str | None = None
@@ -176,6 +181,8 @@ class ManualCLIApprovalAuthorizer:
             ]
         )
         prompt = "\n".join(lines)
+        if self._request_confirm is not None:
+            return self._request_confirm(request, prompt, self._allowed_index).strip() == confirmation
         if self._confirm is not None:
             return self._confirm(prompt).strip() == confirmation
         if not sys.stdin.isatty():

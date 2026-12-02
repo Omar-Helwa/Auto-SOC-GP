@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
 import path from "node:path";
 import type { PreflightBlocker, PreflightResponse } from "@/types/api";
 import { datasetBlockers, listDatasets } from "./datasets";
@@ -13,11 +14,29 @@ import { SAFE_ID, envVar, repoRoot } from "./env";
 export const RUNNER_RELATIVE = ["99_integration", "assembled_runs", "run_with_real_red_and_blue.py"];
 const OUTPUT_CAP = 4000;
 
+/**
+ * Edit constraints for a round, by convention:
+ *   99_integration/assembled_runs/edit_constraints/<detection_id>.json, else
+ *   99_integration/assembled_runs/edit_constraints/<evaluation_set_id>.json.
+ * Without a file the runner uses its built-in defaults (LSASS only) and
+ * refuses other detections, which the preflight output then shows.
+ */
+export function editConstraintsFile(evaluationSetId: string, detectionId: string): string | null {
+  const dir = path.join(repoRoot(), "99_integration", "assembled_runs", "edit_constraints");
+  for (const name of [detectionId, evaluationSetId]) {
+    const file = path.join(dir, `${name}.json`);
+    if (existsSync(file)) return file;
+  }
+  return null;
+}
+
 export function preflightArgs(evaluationSetId: string, detectionId: string): string[] {
+  const constraints = editConstraintsFile(evaluationSetId, detectionId);
   return [
     path.join(repoRoot(), ...RUNNER_RELATIVE),
     "--evaluation-set", evaluationSetId,
     "--detection-id", detectionId,
+    ...(constraints ? ["--edit-constraints", constraints] : []),
     "--preflight-only",
   ];
 }

@@ -1,5 +1,6 @@
 "use client";
 import Link from "next/link";
+import { RunApprovals } from "./RunApprovals";
 import { useState } from "react";
 import { Check, ShieldCheck, X } from "lucide-react";
 import { StatePill } from "@/components/runs/RunsTable";
@@ -94,7 +95,7 @@ function ActiveRun({ runId, demo }: { runId: string; demo: boolean }) {
               <p className="text-body-sm text-on-surface-variant">Splunk searches require explicit operator sign-off. Nothing is auto-approved.</p>
             </div>
           </div>
-          <Pill tone="amber">{demo ? "Awaiting decision (demo)" : gated.length ? "May be awaiting approval in the runner terminal" : "No approval-gated step running"}</Pill>
+          <Pill tone="amber">{demo ? "Awaiting decision (demo)" : gated.length ? `Approval-gated step running: ${gated.map((a) => stageName(a.state)).join(", ")}` : "No approval-gated step running"}</Pill>
         </div>
         {demo ? (
           <>
@@ -107,9 +108,7 @@ function ActiveRun({ runId, demo }: { runId: string; demo: boolean }) {
           </>
         ) : (
           <>
-            <p className="text-body-md">
-              The Python runner shows the operation, dataset scope, time range and exact SPL, then waits for you to type <code className="font-mono">APPROVE apv-…</code> in its own terminal. That approval is bound to the exact search. The runner does not persist pending approvals, so this page cannot display or submit them, and it has no approve button.
-            </p>
+            <RunApprovals taskId={d.runId} open={!d.closedAt} />
             {gated.length > 0 && <p className="text-body-sm">Running now: {gated.map((a) => `${stageName(a.state)} (attempt ${a.number})`).join(", ")}.</p>}
           </>
         )}

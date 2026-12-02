@@ -1,7 +1,7 @@
 import Link from "next/link";
 import { CheckCircle2, CircleAlert, Gavel, Hourglass, OctagonX, Ban, Minus } from "lucide-react";
 import { formatDateTime, formatDuration } from "@/lib/format";
-import { stageName } from "@/lib/workflow";
+import { activeStageName } from "@/lib/workflow";
 import type { RoundOutcome, RoundState, RunSummary } from "@/types/api";
 import { Pill } from "@/components/ui";
 
@@ -22,7 +22,7 @@ export function StatePill({ state, stale = false }: { state: RoundState; stale?:
   if (state === "inconclusive") return <Pill tone="amber" icon={<CircleAlert className={icon} aria-hidden="true" />}>Inconclusive</Pill>;
   return (
     <Pill tone={stale ? "amber" : "blue"} icon={<Hourglass className={icon} aria-hidden="true" />}>
-      {stale ? `Open, no recent update (${stageName(state)})` : `In progress (${stageName(state)})`}
+      {stale ? `Open, no recent update (at ${activeStageName(state)})` : `In progress (${activeStageName(state)})`}
     </Pill>
   );
 }

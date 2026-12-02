@@ -709,6 +709,8 @@ def build_splunk_platform_service(
     latest_time: str = "now",
     env_file: str | Path | None = None,
     approval_grant: str | Path | None = None,
+    approval_channel: str | Path | None = None,
+    approval_timeout_seconds: float = 600.0,
 ) -> SplunkPlatformService:
     """Build the live adapter from the repository ``.env`` with an interactive approver.
 
@@ -716,6 +718,9 @@ def build_splunk_platform_service(
     inside the operator-approved batch plan are approved without a prompt; the
     read-only scope and ``apv-`` binding checks still run (see batch_approval.py).
 
+    With ``approval_channel`` (a directory created by the GUI launcher), each
+    search is asked over files instead of the terminal; the scope and binding
+    checks are unchanged (see splunk_execution/approval_channel.py).
     Requires HTTPS with certificate verification. A private or self-signed
     Splunk certificate is supported through ``AUTOSOC_SPLUNK_CA_CERT``; a
     verification bypass is refused here.
@@ -731,7 +736,18 @@ def build_splunk_platform_service(
         )
     if connection.ca_cert and not os.path.isfile(connection.ca_cert):
         raise ValueError("AUTOSOC_SPLUNK_CA_CERT does not name a readable file")
-    if approval_grant is not None:
+    if approval_grant is not None and approval_channel is not None:
+        raise ValueError("choose one approval mode: grant or channel")
+    if approval_channel is not None:
+        from splunk_execution.approval_channel import FileApprovalChannel  # noqa: PLC0415
+        inner_authorizer = ManualCLIApprovalAuthorizer(
+            runtime.index,
+            require_binding=True,
+            request_confirm=FileApprovalChannel(
+                approval_channel, timeout_seconds=approval_timeout_seconds
+            ),
+        )
+    elif approval_grant is not None:
         from batch_approval import GrantApprovalAuthorizer  # noqa: PLC0415
 
         inner_authorizer: Any = GrantApprovalAuthorizer(approval_grant, runtime.index)

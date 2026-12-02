@@ -57,6 +57,13 @@ export const STATUS_LABEL: Record<StageStatus, string> = {
   stopped: "Inconclusive",
 };
 
+/** The step running now for an open round: the one after the last finished state. */
+export function activeStageName(state: RoundState): string {
+  const i = STAGES.findIndex((s) => s.state === state);
+  if (i < 0 || i + 1 >= STAGES.length) return stageName(state);
+  return STAGES[i + 1].name;
+}
+
 export function stageName(state: RoundState): string {
   return STAGES.find((s) => s.state === state)?.name ?? (state === "failed" ? "Failed" : state === "inconclusive" ? "Inconclusive" : state);
 }
