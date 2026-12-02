@@ -649,7 +649,15 @@ def _as_step_output(value: Any, artifact_name: str) -> WorkflowStepOutput:
             )
         return value
     if isinstance(value, Mapping):
-        return WorkflowStepOutput(messages={artifact_name: value}, raw_output=value)
+        # A component adapter may annotate its payload (for example Blue's
+        # proposer); keep that in the audit record, not in the contract message.
+        payload = dict(value)
+        return WorkflowStepOutput(
+            messages={artifact_name: payload},
+            raw_output=payload,
+            model_id=getattr(value, "model_id", None),
+            detail=getattr(value, "audit_detail", "") or "",
+        )
     raise WorkflowServiceError(
         f"Component output for {artifact_name!r} must be a contract mapping", category="internal"
     )

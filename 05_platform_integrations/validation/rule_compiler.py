@@ -15,11 +15,7 @@ from .proposals import require_valid_contract
 _SELECTION_PLACEHOLDER = re.compile(r"\{\{([A-Za-z_][A-Za-z0-9_]*)\}\}")
 _SELECTION_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _FIELD_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,63}$")
-_PRESERVED_PIPELINE_RULE = (
-    "67d4dbef-9564-4699-8da8-03a151529edc",
-    "15",
-)
-_PRESERVED_PIPELINE_COMMANDS = {"stats", "convert", "search"}
+_PRESERVED_PIPELINE_COMMANDS = {"fillnull", "stats", "convert", "search"}
 
 
 def _split_spl_pipeline(spl: str) -> tuple[str, list[str]]:
@@ -52,6 +48,29 @@ def _split_spl_pipeline(spl: str) -> tuple[str, list[str]]:
     return head, pipeline
 
 
+def _unquoted_text(spl: str) -> str:
+    """``spl`` with every double-quoted value removed (backslash escapes honoured)."""
+    output: list[str] = []
+    in_quote = False
+    index = 0
+    while index < len(spl):
+        char = spl[index]
+        if in_quote:
+            if char == "\\" and index + 1 < len(spl):
+                index += 2
+                continue
+            if char == '"':
+                in_quote = False
+        elif char == '"':
+            in_quote = True
+        else:
+            output.append(char)
+        index += 1
+    if in_quote:
+        raise ValueError("base SPL contains an unterminated quoted value")
+    return "".join(output)
+
+
 def _normalize_spl_whitespace(spl: str) -> str:
     output: list[str] = []
     in_quote = False
@@ -82,19 +101,19 @@ def _normalize_spl_whitespace(spl: str) -> str:
     return "".join(output).strip()
 
 
-def _validate_preserved_pipeline(
-    detection_id: str, rule_version: str, pipeline: list[str]
-) -> None:
+def _validate_preserved_pipeline(spl_template: str, pipeline: list[str]) -> None:
+    """Accept a read-only tail only in a shape with a per-event projection.
+
+    Any detection may keep [fillnull] | stats ... | convert ... | [search *];
+    event_level_search defines the accepted shape and refuses everything else.
+    """
     if not pipeline:
         return
-    if (detection_id, rule_version) != _PRESERVED_PIPELINE_RULE:
-        raise ValueError(
-            "preserved SPL pipelines are only supported for the approved imported rule"
-        )
     for segment in pipeline:
         command = segment.split(None, 1)[0].lower()
         if command not in _PRESERVED_PIPELINE_COMMANDS:
             raise ValueError(f"pipeline command {command!r} is not approved")
+    event_level_search(spl_template)
 
 
 @dataclass(frozen=True)
@@ -102,8 +121,9 @@ class BaseRule:
     """Trusted, read-only base SPL with optional named selection fragments.
 
     ``spl_template`` may reference a selection as ``{{selection_name}}``.
-    Model-proposed edits can only change those fragments or add a filter. One
-    imported rule may retain its approved, read-only stats/convert/search tail.
+    Model-proposed edits can only change those fragments or add a filter. An
+    imported rule may retain a read-only fillnull/stats/convert/search * tail
+    in the shape event_level_search accepts.
     """
 
     task_id: str
@@ -121,14 +141,16 @@ class BaseRule:
             raise ValueError("spl_template must be a non-empty string")
         if len(self.spl_template) > 20_000:
             raise ValueError("spl_template exceeds the 20000 character limit")
-        if any(char in self.spl_template for char in (";", "`", "[", "]")):
+        if any(char in self.spl_template for char in (";", "`")):
+            raise ValueError("base SPL contains an unsupported construct")
+        # Brackets start a subsearch only outside quotes; inside a quoted value
+        # (for example "*Reflection.Assembly]::Load*") they are literal text.
+        if any(char in _unquoted_text(self.spl_template) for char in ("[", "]")):
             raise ValueError("base SPL contains an unsupported construct")
         if any(ord(char) < 32 and not char.isspace() for char in self.spl_template):
             raise ValueError("base SPL contains a control character")
         _, pipeline = _split_spl_pipeline(self.spl_template)
-        _validate_preserved_pipeline(
-            self.detection_id, self.rule_version, pipeline
-        )
+        _validate_preserved_pipeline(self.spl_template, pipeline)
         if not isinstance(self.selections, Mapping):
             raise ValueError("selections must be a mapping")
         for name, expression in self.selections.items():
@@ -258,6 +280,13 @@ def event_level_search(rule_text: str) -> str:
     ``convert`` and a final ``search *`` do not filter and are dropped. Any
     other tail command (for example a ``search`` over aggregated values)
     would change which events alert, so it is rejected rather than ignored.
+
+    ``fillnull`` before ``stats`` fills empty fields, so a by-field it fills
+    needs no presence filter: a bare ``fillnull`` (all fields) removes them all,
+    ``fillnull a b`` removes those for ``a`` and ``b``. This assumes the CIM
+    fields a Security Content rule groups by (dest, signature, vendor_product,
+    ...) exist in the indexed data, as the Splunk Windows add-on provides. A
+    ``fillnull`` after ``stats`` only fills aggregated rows and filters nothing.
     """
     if not isinstance(rule_text, str) or not rule_text.strip():
         raise ValueError("rule_text must be a non-empty string")
@@ -266,11 +295,22 @@ def event_level_search(rule_text: str) -> str:
     if not body:
         raise ValueError("rule search head has no detection conditions")
     presence: list[str] = []
+    filled: set[str] = set()
+    fill_all = False
     seen_stats = False
     for position, segment in enumerate(pipeline):
         words = segment.split(None, 1)
         command = words[0].lower()
         if command == "convert":
+            continue
+        if command == "fillnull":
+            if seen_stats:
+                continue  # fills aggregated rows only
+            names = _fillnull_fields(words[1] if len(words) == 2 else "")
+            if names is None:
+                fill_all = True
+            else:
+                filled.update(names)
             continue
         if command == "search" and len(words) == 2 and words[1].strip() == "*":
             if position != len(pipeline) - 1:
@@ -292,10 +332,29 @@ def event_level_search(rule_text: str) -> str:
             f"pipeline command {command!r} may filter aggregated results; "
             "an event-level match set cannot be derived from this rule"
         )
+    if fill_all:
+        presence = []
+    else:
+        presence = [field for field in presence if field not in filled]
     projected = f"({body})"
     if presence:
         projected += " " + " ".join(f"{field}=*" for field in presence)
     return _normalize_spl_whitespace(projected)
+
+
+_FILLNULL_VALUE = re.compile(r'^value=(?:"[^"\\]*"|[^\s"]+)$', re.IGNORECASE)
+
+
+def _fillnull_fields(arguments: str) -> list[str] | None:
+    """Fields a ``fillnull`` fills: None means all fields. Anything unusual is refused."""
+    names: list[str] = []
+    for token in arguments.split():
+        if _FILLNULL_VALUE.fullmatch(token):
+            continue
+        if not _BY_FIELD.fullmatch(token):
+            raise ValueError(f"unsupported fillnull argument: {token!r}")
+        names.append(token)
+    return names or None
 
 
 def _conditions_to_spl(conditions: list[Mapping[str, Any]]) -> str:

@@ -297,6 +297,34 @@ class EventLevelProjectionTests(unittest.TestCase):
             'TargetImage="*\\\\lsass.exe") dest=* signature_id=* SourceImage=*',
         )
 
+    def test_fillnull_before_stats_removes_presence_filters_it_satisfies(self) -> None:
+        head = 'EventCode=4104 ScriptBlockText="*Get-DomainGroup*"'
+        self.assertEqual(
+            event_level_search(f"{head} | fillnull | stats count by dest user | search *"),
+            f"({head})",
+        )
+        self.assertEqual(
+            event_level_search(f"{head} | fillnull value=NULL dest | stats count by dest user"),
+            f"({head}) user=*",
+        )
+        # After stats, fillnull fills aggregated rows only: presence filters stay.
+        self.assertEqual(
+            event_level_search(f"{head} | stats count by dest | fillnull"),
+            f"({head}) dest=*",
+        )
+        with self.assertRaisesRegex(ValueError, "fillnull argument"):
+            event_level_search(f"{head} | fillnull bad-field | stats count by dest")
+
+    def test_brackets_are_refused_only_outside_quoted_values(self) -> None:
+        from validation.rule_compiler import BaseRule
+
+        quoted = 'search index=lab_eval ScriptBlockText="*Reflection.Assembly]::Load*"'
+        BaseRule(task_id="t", detection_id="d", rule_version="1",
+                 spl_template=quoted, selections={})
+        with self.assertRaisesRegex(ValueError, "unsupported construct"):
+            BaseRule(task_id="t", detection_id="d", rule_version="1",
+                     spl_template="search index=lab_eval [search index=other]", selections={})
+
     def test_plain_search_is_grouped_without_changes(self) -> None:
         self.assertEqual(
             event_level_search('search Image="*\\\\powershell.exe"'),

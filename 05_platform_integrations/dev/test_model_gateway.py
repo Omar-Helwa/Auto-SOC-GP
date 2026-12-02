@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -132,10 +133,14 @@ class ModelGatewayTests(unittest.TestCase):
                     usage=SimpleNamespace(input_tokens=12, output_tokens=4),
                 )
 
-        gateway = GroqModelGateway(
-            api_key="test-key",
-            client=SimpleNamespace(responses=Responses()),
-        )
+        # The default model applies only when GROQ_MODEL_ID is unset; a local
+        # .env loaded by an earlier test must not change this assertion.
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("GROQ_MODEL_ID", None)
+            gateway = GroqModelGateway(
+                api_key="test-key",
+                client=SimpleNamespace(responses=Responses()),
+            )
         response = gateway.generate("system prompt", "task prompt")
 
         self.assertEqual(gateway.BASE_URL, "https://api.groq.com/openai/v1")

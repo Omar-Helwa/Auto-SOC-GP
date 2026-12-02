@@ -1,0 +1,6 @@
+{
+  "allowed_operations": ["add_exclusion"],
+  "allowed_fields": ["Path", "ScriptBlockText"],
+  "attacker_controllable_fields": ["ScriptBlockText"],
+  "max_edits": 1
+}
