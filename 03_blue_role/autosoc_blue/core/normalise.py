@@ -62,4 +62,5 @@ def normalise(draft: Draft, ctx: BlueContext) -> Draft:
         expected_effect=_clip(draft.expected_effect, EFFECT_MAX),
         rationale=_clip(draft.rationale, JUSTIFICATION_MAX),
         source=draft.source,
+        prompt_version=draft.prompt_version,
     )

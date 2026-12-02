@@ -217,6 +217,9 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, ValueError, KeyError) as exc:
         print(f"Cannot freeze a round request from {args.evaluation_set!r}: {exc}")
         return 2
+    # Blue prompt for assembled rounds: 0.2.0 adds the judge feedback of earlier rounds.
+    # Recorded in the frozen round request and in the proposal.
+    round_request["versions"]["blue_prompt"] = _load_adapter("blue_service").BLUE_PROMPT_VERSION
     detection_id = round_request["detection"]["detection_id"]
     if args.edit_constraints is not None:
         edit_constraints = _load_json(args.edit_constraints)
@@ -289,8 +292,12 @@ def main(argv: list[str] | None = None) -> int:
         red=WorkflowComponentAdapter(
             red_service.build_red_service(provider=args.provider), "red_proposal"
         ),
-        blue=WorkflowComponentAdapter(
-            blue_service.build_blue_service(provider=args.provider), "blue_proposal"
+        # Blue returns its provenance (model, prompt version, feedback rounds) to the audit
+        # record and learns from the judge's verdicts on earlier rounds of this detection.
+        blue=blue_service.build_blue_workflow_service(
+            provider=args.provider,
+            feedback_source=blue_service.RepositoryFeedbackSource(repo),
+            hosted_telemetry_confirmed=refusal is None,  # a refusal returned above
         ),
         platform=platform,
         judge=WorkflowComponentAdapter(

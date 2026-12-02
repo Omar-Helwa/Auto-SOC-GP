@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from typing import Mapping
 
 from ..ports import EvidenceSource
+from .feedback import FeedbackContext
 from ..rule_edits.apply import parse_rule
 from ..schemas.models import BlueInput, ObservedCase
 
@@ -17,6 +18,7 @@ class BlueContext:
     rule: dict
     notes: list[str] = field(default_factory=list)
     sigma_text: str | None = None  # internal Sigma form when the input rule is SPL
+    feedback: FeedbackContext = field(default_factory=FeedbackContext)  # earlier judge verdicts
 
     @property
     def false_positives(self) -> list[ObservedCase]:
@@ -49,7 +51,8 @@ class BlueContext:
         return [k for k in self.rule["detection"] if k != "condition"]
 
 
-def build_context(inp: BlueInput, evidence: EvidenceSource | None = None) -> BlueContext:
+def build_context(inp: BlueInput, evidence: EvidenceSource | None = None,
+                  feedback: FeedbackContext | None = None) -> BlueContext:
     """Parse the rule and (optionally) enrich cases with extra fields by reference.
 
     Enrichment only ADDS fields that are missing; it never changes a field the
@@ -87,4 +90,5 @@ def build_context(inp: BlueInput, evidence: EvidenceSource | None = None) -> Blu
             for key, value in extra.items():
                 if key not in case.observed_fields and isinstance(value, str):
                     case.observed_fields[key] = value
-    return BlueContext(input=inp, rule=rule, notes=notes, sigma_text=sigma_text)
+    return BlueContext(input=inp, rule=rule, notes=notes, sigma_text=sigma_text,
+                       feedback=feedback or FeedbackContext())
