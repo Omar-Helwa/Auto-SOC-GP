@@ -21,7 +21,9 @@ from .errors import SplError, SplUnsupported
 
 SCOPE_FIELDS = ("index", "sourcetype", "source", "earliest", "latest")
 _IGNORED_TAIL = {"table", "fields"}
-_PRESERVED_PIPELINE = {"stats", "convert", "search"}
+_PRESERVED_PIPELINE = {"fillnull", "stats", "convert", "search"}
+_PIPE_FIELD = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*$")
+_FILLNULL_VALUE = re.compile(r'^value=(?:"[^"\\]*"|[^\s"]+)$', re.IGNORECASE)
 _KNOWN_COMMANDS = {
     "eval": "eval computes new fields",
     "rex": "rex extracts fields with a regular expression",
@@ -325,12 +327,40 @@ def _split_scope(root) -> tuple[dict[str, list[str]], object]:
     return scope, make_and(rest)
 
 
+def _check_preserved_shape(commands: list[tuple[str, str]]) -> None:
+    """Accept only the read-only tail shape the Platform can project per event.
+
+    [fillnull] -> stats ... [by fields] -> convert ... -> [search *], where
+    fillnull is bare or lists plain fields / value=..., stats appears once, and
+    search is only a final "search *". The same rules as the Platform's
+    event_level_search, so Blue never accepts a rule the Platform refuses.
+    """
+    seen_stats = False
+    for position, (cmd, args) in enumerate(commands):
+        if cmd == "fillnull":
+            for token in args.split():
+                if not (_FILLNULL_VALUE.fullmatch(token) or _PIPE_FIELD.fullmatch(token)):
+                    raise SplUnsupported(f"unsupported fillnull argument {token!r}",
+                                         construct="| fillnull")
+        elif cmd == "stats":
+            if seen_stats:
+                raise SplUnsupported("a second '| stats' aggregates aggregated rows",
+                                     construct="| stats")
+            seen_stats = True
+        elif cmd == "search":
+            if args.strip() != "*" or position != len(commands) - 1:
+                raise SplUnsupported("only a final '| search *' is accepted after the search; "
+                                     "any other '| search' filters aggregated rows",
+                                     construct="| search")
+
+
 def parse_spl(text: str, *, allow_preserved_pipeline: bool = False) -> SplSearch:
     if not isinstance(text, str) or not text.strip():
         raise SplError("the search is empty", construct="empty")
     body, tails = _split_pipes(text.strip())
     notes: list[str] = []
     preserved_commands: list[str] = []
+    preserved_segments: list[tuple[str, str]] = []
     for seg in tails:
         words = seg.strip().split(None, 1)
         cmd = words[0].lower() if words else ""
@@ -339,6 +369,7 @@ def parse_spl(text: str, *, allow_preserved_pipeline: bool = False) -> SplSearch
             continue
         if allow_preserved_pipeline and cmd in _PRESERVED_PIPELINE:
             preserved_commands.append(cmd)
+            preserved_segments.append((cmd, words[1] if len(words) == 2 else ""))
             continue
         if not cmd:
             raise SplError("an empty pipe segment ('| |' or a trailing '|')", construct="syntax")
@@ -347,6 +378,8 @@ def parse_spl(text: str, *, allow_preserved_pipeline: bool = False) -> SplSearch
             f"the pipe command '{cmd}' is not supported ({why}). Blue only reads a plain search; "
             "only a trailing '| table ...' or '| fields ...' is accepted (and ignored).",
             construct=f"| {cmd}")
+    if preserved_segments:
+        _check_preserved_shape(preserved_segments)
     if preserved_commands:
         notes.append(
             "preserved trusted pipeline commands "

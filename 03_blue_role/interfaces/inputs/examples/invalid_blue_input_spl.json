@@ -7,7 +7,7 @@
     "detection_id": "win-encoded-powershell",
     "rule_version": "3.2.0",
     "rule_format": "spl",
-    "rule_text": "index=winlogs (Image=\"*\\\\powershell.exe\" OR Image=\"*\\\\pwsh.exe\") (CommandLine=\"* -enc *\" OR CommandLine=\"* -EncodedCommand *\") | stats count by User, Image",
+    "rule_text": "index=winlogs (Image=\"*\\\\powershell.exe\" OR Image=\"*\\\\pwsh.exe\") (CommandLine=\"* -enc *\" OR CommandLine=\"* -EncodedCommand *\") | eval suspicious=1",
     "logic_summary": "PowerShell or pwsh process whose command line contains -enc or -EncodedCommand.",
     "attack_techniques": [
       "T1059.001"
@@ -88,5 +88,5 @@
       "failure_reason": "Relied on an attacker-controllable field only; trivially evadable."
     }
   ],
-  "_why_invalid": "Passes the schema but Blue refuses it: a pipe command other than a trailing '| table' / '| fields' (here stats) is not part of the supported SPL subset. Blue answers with an error_response, category validation."
+  "_why_invalid": "Passes the schema but Blue refuses it: a pipe command other than a trailing '| table' / '| fields' or the read-only fillnull/stats/convert/search * tail (here eval) is not part of the supported SPL subset. Blue answers with an error_response, category validation."
 }

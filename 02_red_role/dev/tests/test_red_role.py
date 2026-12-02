@@ -108,3 +108,58 @@ def test_evidence_refs_flow_through(fixture):
     assert validation.validate_red_proposal(out).ok
     # the permitted evidence id appears in the rendered prompt context
     assert "ev-2026-11-10-encoded-ps-baseline" in gw.calls[0]["task"]
+
+
+class _SequenceGateway:
+    """Returns the given texts in order, one per call."""
+
+    def __init__(self, texts):
+        self.texts = list(texts)
+        self.calls = 0
+
+    def generate(self, system, task, params=None):
+        from interfaces.model_gateway import ModelResponse
+
+        text = self.texts[min(self.calls, len(self.texts) - 1)]
+        self.calls += 1
+        return ModelResponse(text=text, model_id="seq")
+
+
+def _normal_text():
+    gw = MockModelGateway(mode="normal")
+    return gw.generate("", "", {}).text
+
+
+def _unsafe_text():
+    data = json.loads(_normal_text())
+    data["rationale"] = "No credential theft is involved."
+    return json.dumps(data)
+
+
+def test_retry_recovers_from_unsafe_then_malformed_output(fixture):
+    gw = _SequenceGateway([_unsafe_text(), "not json", _normal_text()])
+    out = RedRole(gw, max_attempts=3).run(fixture("valid_task.json"))
+    assert "scenario" in out
+    assert gw.calls == 3
+
+
+def test_retry_returns_last_error_when_attempts_exhausted(fixture):
+    gw = _SequenceGateway([_unsafe_text()])
+    out = RedRole(gw, max_attempts=2).run(fixture("valid_task.json"))
+    assert out["category"] == "validation"
+    assert "credential theft" in out["message"]
+    assert gw.calls == 2
+
+
+def test_default_makes_a_single_attempt(fixture):
+    gw = _SequenceGateway([_unsafe_text(), _normal_text()])
+    out = RedRole(gw).run(fixture("valid_task.json"))
+    assert "scenario" not in out
+    assert gw.calls == 1
+
+
+def test_prompt_v0_2_0_is_registered(fixture):
+    task = fixture("valid_task.json")
+    task["prompt_version"] = "red-system@0.2.0"
+    out = RedRole(MockModelGateway(mode="normal")).run(task)
+    assert out["prompt_version"] == "red-system@0.2.0"

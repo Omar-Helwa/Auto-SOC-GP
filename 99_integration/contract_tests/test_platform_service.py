@@ -377,6 +377,8 @@ def test_hosted_provider_policy_refuses_private_or_unconfirmed_telemetry():
     assert "non-public" in runner._hosted_model_refusal("groq", ["public_dataset", "lab_telemetry"], True)
     assert "--allow-public" in runner._hosted_model_refusal("xai", ["public_dataset"], False)
     assert runner._hosted_model_refusal("groq", ["public_dataset"], True) is None
+    assert "--allow-lab" in runner._hosted_model_refusal("groq", ["lab_telemetry"], True)
+    assert runner._hosted_model_refusal("groq", ["lab_telemetry"], True, True) is None
 
 
 # --------------------------------------------------------- Splunk responses

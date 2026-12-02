@@ -376,16 +376,27 @@ class ProposalExecutionTests(unittest.TestCase):
         self.assertEqual(final_search, "search *")
         self.assertNotIn("\n", compiled)
 
-    def test_pipeline_commands_are_limited_to_the_approved_imported_rule(self) -> None:
-        with self.assertRaisesRegex(ValueError, "approved imported rule"):
-            BaseRule(
-                task_id="task-1",
-                detection_id="another-rule",
-                rule_version="1",
-                spl_template="search index=lab_eval | stats count",
-                selections={},
-            )
-
+    def test_pipeline_tail_is_limited_to_the_read_only_shape(self) -> None:
+        # Any detection may keep the read-only tail; its shape is what is checked.
+        BaseRule(
+            task_id="task-1",
+            detection_id="another-rule",
+            rule_version="1",
+            spl_template="search index=lab_eval EventCode=4104 | fillnull | stats count by dest",
+            selections={},
+        )
+        for template in (
+            "search index=lab_eval | stats count by dest | search count>5",
+            "search index=lab_eval | stats count by dest | stats count by user",
+        ):
+            with self.subTest(template), self.assertRaisesRegex(ValueError, "may filter"):
+                BaseRule(
+                    task_id="task-1",
+                    detection_id="another-rule",
+                    rule_version="1",
+                    spl_template=template,
+                    selections={},
+                )
         with self.assertRaisesRegex(ValueError, "not approved"):
             BaseRule(
                 task_id="task-1",

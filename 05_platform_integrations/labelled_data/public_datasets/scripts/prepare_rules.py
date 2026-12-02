@@ -80,6 +80,23 @@ def scenarios_of(det: dict) -> set[str]:
     return out
 
 
+TEST_FILE_RE = re.compile(r"datasets/attack_techniques/([^/]+)/([^/]+)/([^/?#]+)$")
+
+
+def test_files_of(det: dict) -> list[dict]:
+    """The detection's own tests.attack_data files, as scenario folder + file name."""
+    out = []
+    for test in det.get("tests") or []:
+        for ad in test.get("attack_data") or []:
+            m = TEST_FILE_RE.search(str(ad.get("data", "")))
+            if m:
+                item = {"scenario_id": f"{m.group(1)}__{m.group(2)}", "file": m.group(3),
+                        "source": ad.get("source")}
+                if item not in out:
+                    out.append(item)
+    return out
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--eval-set-id", required=True)
@@ -124,6 +141,7 @@ def main() -> int:
         index.append({
             "detection_id": det["id"], "name": det["name"], "type": det.get("type"),
             "attack_techniques": techniques, "attack_scenarios": sorted(used),
+            "attack_test_files": [t for t in test_files_of(det) if t["scenario_id"] in used],
             "original_file": str(f.relative_to(RULES)), "original_search": det["search"],
             "rule_text_sha256": hashlib.sha256(rule_text.encode()).hexdigest(),
             "unresolved_macros": sorted(set(unknown)),

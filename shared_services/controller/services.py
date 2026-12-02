@@ -12,6 +12,17 @@ class ServiceResult:
 
     contract: str
     payload: dict[str, Any]
+    # Optional audit annotations, for example which proposer produced a model
+    # proposal. They are recorded in the audit log, never in the contract payload.
+    model_id: str | None = None
+    audit_detail: str = ""
+
+
+class ComponentOutput(dict):
+    """A contract payload plus the audit annotations its ServiceResult carried."""
+
+    model_id: str | None = None
+    audit_detail: str = ""
 
 
 @runtime_checkable
@@ -84,4 +95,9 @@ class WorkflowComponentAdapter:
                 category="validation",
                 details={"expected_contract": self._expected_contract, "actual_contract": result.contract},
             )
-        return result.payload
+        if result.model_id is None and not result.audit_detail:
+            return result.payload
+        output = ComponentOutput(result.payload)
+        output.model_id = result.model_id
+        output.audit_detail = result.audit_detail
+        return output

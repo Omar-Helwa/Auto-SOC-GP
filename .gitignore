@@ -23,3 +23,15 @@ venv/
 
 # Assembled-run Platform evidence (measured telemetry; may be private)
 99_integration/reports/platform_evidence/
+
+# Local env variants (keep only a committed example, if one exists)
+.env.*
+!.env.example
+# Label review sheets (review_labels.py --sheet): every event, including lab
+# hostnames, account SIDs and full attack script text
+05_platform_integrations/labelled_data/public_datasets/**/review*.csv
+# Lab capture output from Invoke-BenignPsScenarios.ps1 (raw lab telemetry)
+**/capture_output/
+
+# Analysis outputs and batch logs (round data, lab paths, approved SPL)
+99_integration/reports/analysis/

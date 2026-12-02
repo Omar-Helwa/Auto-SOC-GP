@@ -78,9 +78,40 @@ def build_blue_service(
     def handle(payload: dict) -> ServiceResult:
         result = blue.run(payload)
         contract = "blue_proposal" if "edits" in result else "error_response"
-        return ServiceResult(contract=contract, payload=result)
+        model_id, detail = _proposer_audit(blue.last_trace)
+        return ServiceResult(
+            contract=contract, payload=result, model_id=model_id, audit_detail=detail
+        )
 
     return CallableService(handle)
+
+
+def _proposer_audit(trace: dict | None) -> tuple[str | None, str]:
+    """Which proposer produced Blue's answer, and why earlier attempts failed.
+
+    ``model_id`` is "llm:<model>" for a model proposal and "deterministic" for
+    the rule-based fallback, so model comparisons can exclude fallback rounds.
+    """
+    if not trace:
+        return None, ""
+    attempts = trace.get("attempts") or []
+    accepted = next((a for a in attempts if a.get("status") == "accepted"), None)
+    model_id = (accepted or {}).get("source") or trace.get("proposer_used")
+    failed = [
+        f"{a.get('source') or a.get('proposer')} attempt {a.get('attempt')} {a.get('status')}: "
+        + "; ".join(str(r) for r in (a.get("reasons") or []))[:300]
+        for a in attempts
+        if a.get("status") != "accepted"
+    ]
+    if model_id == "deterministic" and failed:
+        detail = "Blue proposal by the deterministic fallback after " + " | ".join(failed)
+    elif accepted:
+        detail = f"Blue proposal by {model_id}" + (
+            f" after {len(failed)} rejected or failed attempt(s)" if failed else ""
+        )
+    else:
+        detail = "Blue produced no accepted proposal: " + " | ".join(failed)
+    return model_id, detail[:2000]
 
 
 def blue_input_from_context(ctx: dict, evidence_fixture: Path | str = DEFAULT_EVIDENCE_FIXTURE) -> dict:
@@ -129,6 +160,13 @@ def _apply_platform_evidence(blue_input: dict, round_request: dict, results: dic
 
 
 _EVENT_METADATA_FIELDS = ("host", "source", "sourcetype")
+# blue_input observed_fields values are limited to 4000 characters. Longer values
+# (whole scripts in PowerShell ScriptBlockText) are cut to the first 4000
+# characters; the case's label_note records which fields were cut and their
+# full length. No marker text is added to the value itself, so Blue cannot
+# write an exclusion on text that is not in the event. The Judge still measures
+# the full events in Splunk.
+_MAX_OBSERVED_VALUE = 4000
 
 
 def platform_evidence_cases(
@@ -144,8 +182,10 @@ def platform_evidence_cases(
     """Join verified telemetry, reviewed labels, and baseline matches into Blue cases.
 
     False positives are reviewed benign events the baseline matched; must-detect
-    cases are every reviewed attack event. Event identity is ``event_id`` in all
-    three artifacts.
+    cases are the reviewed attack events the baseline matched. An exclusion can
+    only remove matches, so attack events the baseline already misses cannot be
+    lost and would only enlarge Blue's prompt. The Judge still measures every
+    labelled event. Event identity is ``event_id`` in all three artifacts.
 
     ``observed_fields`` limits what each case copies from the event: only the
     named fields are taken from ``fields`` (or from the event's host/source/
@@ -210,9 +250,20 @@ def platform_evidence_cases(
                 raise ValueError(f"Platform telemetry event {event_id!r} has no fields")
             event_by_id[event_id] = event
 
+    truncated: dict[str, list[str]] = {}
+
+    def cut(event_id: str, values: dict) -> dict:
+        out = {}
+        for name, value in values.items():
+            if isinstance(value, str) and len(value) > _MAX_OBSERVED_VALUE:
+                truncated.setdefault(event_id, []).append(f"{name} ({len(value)} chars)")
+                value = value[:_MAX_OBSERVED_VALUE]
+            out[name] = value
+        return out
+
     def observed(event_id: str) -> dict:
         if observed_fields is None:
-            return event_by_id[event_id]
+            return cut(event_id, event_by_id[event_id])
         event = event_by_id[event_id]
         projected = {}
         for name in observed_fields:
@@ -231,7 +282,7 @@ def platform_evidence_cases(
             raise ValueError(
                 f"Platform telemetry event {event_id!r} has none of the fields Blue may observe"
             )
-        return projected
+        return cut(event_id, projected)
 
     baseline_match_ids = {
         match["event_id"] for match in baseline.get("matches", [])
@@ -243,7 +294,7 @@ def platform_evidence_cases(
         if label.get("review", {}).get("status") != "reviewed":
             raise ValueError(f"Platform label for event {event_id!r} is not reviewed")
         is_false_positive = label["label"] == "benign" and event_id in baseline_match_ids
-        is_must_detect = label["label"] == "attack"
+        is_must_detect = label["label"] == "attack" and event_id in baseline_match_ids
         if not is_false_positive and not is_must_detect:
             continue
         if event_id not in event_by_id:
@@ -261,13 +312,21 @@ def platform_evidence_cases(
             },
             "observed_fields": observed(event_id),
         }
+        notes = []
         scenario_id = label.get("scenario_id")
         if scenario_id:
-            case["label_note"] = f"Reviewed scenario: {scenario_id}"
+            notes.append(f"Reviewed scenario: {scenario_id}")
+        if event_id in truncated:
+            notes.append(
+                f"Only the first {_MAX_OBSERVED_VALUE} characters are shown of: "
+                + ", ".join(truncated[event_id])
+            )
+        if notes:
+            case["label_note"] = ". ".join(notes)[:500]
         (false_positives if is_false_positive else must_detect).append(case)
     if not false_positives or not must_detect:
         raise ValueError(
             "Platform evidence must include a baseline-matched benign event "
-            "and at least one reviewed attack event"
+            "and at least one baseline-matched reviewed attack event"
         )
     return false_positives, must_detect

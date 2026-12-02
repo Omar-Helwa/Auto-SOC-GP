@@ -22,6 +22,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import csv
 import hashlib
 import json
 import re
@@ -31,6 +32,8 @@ from pathlib import Path
 from typing import Iterator
 
 import yaml
+
+csv.field_size_limit(2**31 - 1)  # CSV exports hold whole events in one field
 
 from paths import ATTACKS, BENIGN, ROOT as HERE, prepared_dir
 
@@ -71,25 +74,128 @@ def parse_xml_event(line: str) -> dict:
     return fields
 
 
-def iter_records(path: Path) -> Iterator[tuple[str, dict]]:
-    """Yield (raw_text, fields). Supports one-XML-event-per-line and JSON lines."""
+class ParseStats:
+    """Counts records that could not be parsed and were therefore not labelled."""
+
+    def __init__(self) -> None:
+        self.dropped = 0
+        self.examples: list[str] = []
+
+    def drop(self, path: Path, text: str) -> None:
+        self.dropped += 1
+        if len(self.examples) < 5:
+            self.examples.append(f"{path.name}: {text[:80]!r}")
+
+
+def _strip_events_wrapper(text: str) -> str:
+    """Remove an <Events> ... </Events> wrapper (wevtutil exports) around one event."""
+    if text.startswith("<Events>"):
+        text = text[len("<Events>"):]
+    if text.endswith("</Events>"):
+        text = text[: -len("</Events>")]
+    return text.strip()
+
+
+def _csv_header(line: str) -> list[str] | None:
+    """Return the column names if ``line`` is a Splunk CSV export header with _raw."""
+    if line.startswith("<") or "," not in line:
+        return None
+    columns = next(csv.reader([line]))
+    return columns if "_raw" in columns else None
+
+
+def iter_records(path: Path, stats: ParseStats | None = None) -> Iterator[tuple[str, dict]]:
+    """Yield (raw_text, fields) for each event in ``path``.
+
+    Supports Windows XML events (one per line, or spread over several lines when
+    a field such as ScriptBlockText or TaskContent contains line breaks), JSON
+    lines, and Splunk CSV export sections (a header row with a ``_raw`` column;
+    the event is taken from ``_raw``). Text that is not a complete, parseable
+    event is dropped and counted in ``stats``: a fragment is not an event and
+    must not get a label.
+    """
+    stats = stats if stats is not None else ParseStats()
+
+    def emit(raw: str) -> Iterator[tuple[str, dict]]:
+        try:
+            fields = parse_xml_event(raw)
+        except ET.ParseError:
+            stats.drop(path, raw)
+            return
+        if fields:
+            yield raw, fields
+        else:
+            stats.drop(path, raw)
+
+    # Text mode translates \r\n and lone \r to \n, exactly as line-by-line file
+    # iteration did, so raw text, and therefore event IDs, match earlier builds.
     with path.open("r", encoding="utf-8", errors="replace") as fh:
-        for line in fh:
-            line = line.strip()
-            if not line:
+        lines = fh.read().split("\n")
+
+    buf: list[str] = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        i += 1
+        if buf:
+            buf.append(line)
+            if "</Event>" not in line:
                 continue
-            if line.startswith("<Event"):
-                try:
-                    yield line, parse_xml_event(line)
-                except ET.ParseError:
-                    yield line, {}
-            elif line.startswith("{"):
-                try:
-                    yield line, json.loads(line)
-                except json.JSONDecodeError:
-                    yield line, {}
+            raw = _strip_events_wrapper("\n".join(buf))
+            buf = []
+            yield from emit(raw)
+            continue
+        stripped = _strip_events_wrapper(line.strip())
+        if not stripped:
+            continue
+        if stripped.startswith("<Event ") or stripped.startswith("<Event>"):
+            if "</Event>" in stripped:
+                yield from emit(stripped)
             else:
-                yield line, {}
+                buf = [stripped]
+            continue
+        if stripped.startswith("{"):
+            try:
+                record = json.loads(stripped)
+            except json.JSONDecodeError:
+                stats.drop(path, stripped)
+                continue
+            if isinstance(record, dict) and record:
+                yield stripped, record
+            else:
+                stats.drop(path, stripped)
+            continue
+        header = _csv_header(stripped)
+        if header is None:
+            stats.drop(path, stripped)
+            continue
+        # Splunk CSV export section: read rows until the next line that starts an
+        # XML event (a new section) or the end of the file.
+        position = [i]
+
+        def section_lines() -> Iterator[str]:
+            while position[0] < len(lines):
+                next_line = lines[position[0]]
+                if next_line.lstrip().startswith("<Event"):
+                    return
+                position[0] += 1
+                yield next_line
+
+        raw_index = header.index("_raw")
+        for row in csv.reader(section_lines()):
+            if not any(cell.strip() for cell in row):
+                continue
+            if len(row) != len(header):
+                stats.drop(path, ",".join(row))
+                continue
+            raw = _strip_events_wrapper(row[raw_index].strip())
+            if raw.startswith("<Event"):
+                yield from emit(raw)
+            else:
+                stats.drop(path, raw or ",".join(row))
+        i = position[0]
+    if buf:
+        stats.drop(path, "\n".join(buf))  # file ended inside an event
 
 
 def collect_sources() -> list[dict]:
@@ -102,10 +208,18 @@ def collect_sources() -> list[dict]:
             man = {}
             if (scen / "manifest.yml").exists():
                 man = yaml.safe_load((scen / "manifest.yml").read_text(encoding="utf-8")) or {}
-            techniques = [t for t in man.get("mitre_technique", []) if TECH_RE.match(str(t))]
-            by_name = {Path(d["path"]).name: d for d in man.get("datasets", []) if "path" in d}
+            # test_files.yml: detection test files fetched by download_attack_data.py
+            # --tests-for-eval-set; it adds per-file source/sourcetype for files
+            # the upstream manifest does not list. The manifest wins on conflicts.
+            extra = {}
+            if (scen / "test_files.yml").exists():
+                extra = yaml.safe_load((scen / "test_files.yml").read_text(encoding="utf-8")) or {}
+            techniques = [t for t in (man.get("mitre_technique") or extra.get("mitre_technique") or [])
+                          if TECH_RE.match(str(t))]
+            by_name = {Path(d["path"]).name: d for d in extra.get("datasets", []) if "path" in d}
+            by_name.update({Path(d["path"]).name: d for d in man.get("datasets", []) if "path" in d})
             for f in sorted(scen.iterdir()):
-                if f.name == "manifest.yml" or f.suffix not in (".log", ".xml", ".json", ".jsonl"):
+                if f.name in ("manifest.yml", "test_files.yml") or f.suffix not in (".log", ".xml", ".json", ".jsonl"):
                     continue
                 meta = by_name.get(f.name, {})
                 sources.append({
@@ -145,6 +259,7 @@ def build(eval_set_id: str, reviewer: str | None, dataset_version: str) -> Path:
     now = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
     review = {"status": "reviewed", "reviewer": reviewer, "reviewed_at": now} if reviewer else {"status": "unreviewed"}
     files_meta = []
+    parse_stats = ParseStats()
 
     with (out / "events" / "events.jsonl").open("w", encoding="utf-8", newline="\n") as ev_fh, \
          (out / "events" / "splunk_hec.jsonl").open("w", encoding="utf-8", newline="\n") as hec_fh:
@@ -160,7 +275,7 @@ def build(eval_set_id: str, reviewer: str | None, dataset_version: str) -> Path:
                 continue
             files_meta.append({"path": str(src["file"].relative_to(HERE)), "sha256": file_sha,
                                "label": src["label"], "scenario_id": src["scenario_id"]})
-            for raw, fields in iter_records(src["file"]):
+            for raw, fields in iter_records(src["file"], parse_stats):
                 event_id = "evt-" + _sha256(raw.encode("utf-8"))[:32]
                 if event_id in seen:
                     counts["duplicates_skipped"] += 1
@@ -192,6 +307,7 @@ def build(eval_set_id: str, reviewer: str | None, dataset_version: str) -> Path:
                 labels.append(lab)
                 counts[src["label"]] += 1
 
+    counts["unparsed_dropped"] = parse_stats.dropped
     checksum = _sha256("\n".join(sorted(seen)).encode("utf-8"))
     label_set = {
         "contract_version": "0.1.0",
@@ -206,7 +322,10 @@ def build(eval_set_id: str, reviewer: str | None, dataset_version: str) -> Path:
     (out / "manifest.json").write_text(json.dumps({
         "evaluation_set_id": eval_set_id, "created_at": now, "counts": counts,
         "evaluation_set_checksum": checksum, "files": files_meta}, indent=2), encoding="utf-8")
-    print(f"attack={counts['attack']} benign={counts['benign']} dup_skipped={counts['duplicates_skipped']}")
+    print(f"attack={counts['attack']} benign={counts['benign']} dup_skipped={counts['duplicates_skipped']} "
+          f"unparsed_dropped={parse_stats.dropped}")
+    for example in parse_stats.examples:
+        print(f"  dropped: {example}")
     print(f"written to {out}")
     return out
 

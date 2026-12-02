@@ -143,23 +143,45 @@ def test_approved_imported_pipeline_is_preserved_only_when_requested():
     assert "only the initial search predicates" in notes[0]
 
 
-def test_context_pipeline_support_is_limited_to_the_selected_imported_rule(
-    fixture_input,
-):
+def test_context_accepts_the_read_only_tail_shape_for_any_rule(fixture_input):
     from autosoc_blue.core.context import build_context
 
     data = fixture_input("spl_single_fp")
-    data["detection"].update(
-        detection_id="67d4dbef-9564-4699-8da8-03a151529edc",
-        rule_version="15",
-        rule_text='EventID=8 TargetImage="*\\\\lsass.exe" | stats count by TargetImage',
-    )
-    context = build_context(BlueInput.from_dict(data))
-    assert any("preserved trusted pipeline" in note for note in context.notes)
+    for detection_id in ("67d4dbef-9564-4699-8da8-03a151529edc", "another-imported-rule"):
+        data["detection"].update(
+            detection_id=detection_id,
+            rule_version="1",
+            rule_text='EventCode=4104 ScriptBlockText="*Get-DomainGroup*" | fillnull '
+                      '| stats count by dest ScriptBlockText | convert ctime(firstTime) | search *',
+        )
+        context = build_context(BlueInput.from_dict(data))
+        assert any("preserved trusted pipeline" in note for note in context.notes)
 
-    data["detection"]["detection_id"] = "another-imported-rule"
-    with pytest.raises(SplUnsupported, match="stats"):
+
+@pytest.mark.parametrize("tail, construct", [
+    ("| stats count by dest | search count>5", "| search"),
+    ("| search * | stats count by dest", "| search"),
+    ("| stats count by dest | stats count by user", "| stats"),
+    ("| fillnull value=0 bad-field | stats count by dest", "| fillnull"),
+    ("| eval x=1 | stats count by dest", "| eval"),
+])
+def test_context_refuses_tails_outside_the_read_only_shape(fixture_input, tail, construct):
+    from autosoc_blue.core.context import build_context
+
+    data = fixture_input("spl_single_fp")
+    data["detection"]["rule_text"] = 'EventCode=4104 ScriptBlockText="*x*" ' + tail
+    with pytest.raises(SplUnsupported) as info:
         build_context(BlueInput.from_dict(data))
+    assert info.value.construct == construct
+
+
+def test_brackets_inside_quoted_values_are_literal_text():
+    rule, _ = spl_to_sigma_rule('ScriptBlockText="*Reflection.Assembly]::Load*"')
+    assert rule["detection"]["sel_scriptblocktext"] == {
+        "ScriptBlockText|contains": "Reflection.Assembly]::Load"
+    }
+    with pytest.raises(SplUnsupported, match="subsearch"):
+        spl_to_sigma_rule('A="x" [search index=other]')
 
 
 def test_leading_search_keyword_is_accepted():
@@ -200,12 +222,12 @@ def test_malformed_or_unsupported_inputs_raise(spl):
 
 def test_engine_answers_unsupported_spl_with_an_error_response(fixture_input):
     data = fixture_input("spl_single_fp")
-    data["detection"]["rule_text"] += " | stats count by User"
+    data["detection"]["rule_text"] += " | eval suspicious=1"
     out = BlueRole().run(data)
     assert validation.validate_error_response(out).ok
     assert out["category"] == "validation"
-    assert "stats" in out["message"] and "not supported" in out["message"]
-    assert out["details"]["unsupported_spl"] == "| stats"
+    assert "eval" in out["message"] and "not supported" in out["message"]
+    assert out["details"]["unsupported_spl"] == "| eval"
     with pytest.raises(InputError):
         BlueEngine().propose(data)
 

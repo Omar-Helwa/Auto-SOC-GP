@@ -708,8 +708,13 @@ def build_splunk_platform_service(
     earliest_time: str = "0",
     latest_time: str = "now",
     env_file: str | Path | None = None,
+    approval_grant: str | Path | None = None,
 ) -> SplunkPlatformService:
     """Build the live adapter from the repository ``.env`` with an interactive approver.
+
+    With ``approval_grant`` (a file from ``batch_approval.create_grant``), searches
+    inside the operator-approved batch plan are approved without a prompt; the
+    read-only scope and ``apv-`` binding checks still run (see batch_approval.py).
 
     Requires HTTPS with certificate verification. A private or self-signed
     Splunk certificate is supported through ``AUTOSOC_SPLUNK_CA_CERT``; a
@@ -726,9 +731,13 @@ def build_splunk_platform_service(
         )
     if connection.ca_cert and not os.path.isfile(connection.ca_cert):
         raise ValueError("AUTOSOC_SPLUNK_CA_CERT does not name a readable file")
-    authorizer = DeadlineGuardedAuthorizer(
-        ManualCLIApprovalAuthorizer(runtime.index, require_binding=True)
-    )
+    if approval_grant is not None:
+        from batch_approval import GrantApprovalAuthorizer  # noqa: PLC0415
+
+        inner_authorizer: Any = GrantApprovalAuthorizer(approval_grant, runtime.index)
+    else:
+        inner_authorizer = ManualCLIApprovalAuthorizer(runtime.index, require_binding=True)
+    authorizer = DeadlineGuardedAuthorizer(inner_authorizer)
     store = EvidenceStore(evidence_dir)
     return SplunkPlatformService(
         ProposalExecutionService(
